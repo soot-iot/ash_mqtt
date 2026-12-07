@@ -47,8 +47,7 @@ defmodule AshMqtt.Runtime.IntegrationTest do
     {:ok, client} =
       Client.start_link(
         transport: EMQTTTransport,
-        transport_opts: transport_opts,
-        reply_prefix: "ash_mqtt_int/_replies/" <> BrokerEnv.rand_hex()
+        transport_opts: transport_opts
       )
 
     ExUnit.Callbacks.on_exit(fn ->

@@ -28,9 +28,15 @@ defmodule AshMqtt.Runtime.Client do
   ## Reply correlation
 
   `invoke/3` allocates a fresh correlation id (16 random bytes), generates
-  a unique response topic (`<reply_prefix>/<correlation_hex>`), subscribes
-  to that response topic before publishing, and waits for either the
-  matching reply or the timeout.
+  a unique response topic, subscribes to that response topic before
+  publishing, and waits for either the matching reply or the timeout.
+
+  The response topic defaults to `<request topic>/reply/<correlation_hex>`.
+  That is the subtopic the broker-config renderers open up for an
+  `action ..., reply: true` declaration, so replies pass the generated
+  ACLs. Pass `:reply_prefix` to `start_link/1` to use
+  `<reply_prefix>/<correlation_hex>` instead; the broker ACL for that
+  prefix is then yours to provide.
 
   Replies arriving for a known correlation id are routed back to the
   caller. Replies arriving after timeout are silently dropped.
@@ -79,8 +85,9 @@ defmodule AshMqtt.Runtime.Client do
       `connect/2`.
 
   Optional:
-    * `:reply_prefix` — base used to derive per-request reply topics.
-      Default `"_replies/<self-pid-hex>"`.
+    * `:reply_prefix` — base used to derive per-request reply topics
+      (`<reply_prefix>/<correlation_hex>`). Default: none, replies go to
+      `<request topic>/reply/<correlation_hex>`.
     * `:name` — GenServer name registration.
   """
   @spec start_link(keyword()) :: GenServer.on_start()
@@ -132,8 +139,7 @@ defmodule AshMqtt.Runtime.Client do
     transport_mod = Keyword.fetch!(opts, :transport)
     transport_opts = Keyword.get(opts, :transport_opts, [])
 
-    reply_prefix =
-      Keyword.get(opts, :reply_prefix, "_replies/" <> hex_pid(self()))
+    reply_prefix = Keyword.get(opts, :reply_prefix)
 
     case transport_mod.connect(transport_opts, self()) do
       {:ok, transport} ->
@@ -157,7 +163,7 @@ defmodule AshMqtt.Runtime.Client do
   def handle_call({:invoke, topic, opts}, from, state) do
     correlation = :crypto.strong_rand_bytes(16)
     correlation_hex = Base.encode16(correlation, case: :lower)
-    response_topic = state.reply_prefix <> "/" <> correlation_hex
+    response_topic = (state.reply_prefix || topic <> "/reply") <> "/" <> correlation_hex
 
     timeout = Keyword.get(opts, :timeout, 5_000)
     timer = Process.send_after(self(), {:invoke_timeout, correlation_hex}, timeout)
@@ -309,13 +315,4 @@ defmodule AshMqtt.Runtime.Client do
   defp do_match(["+" | f_rest], [_ | t_rest]), do: do_match(f_rest, t_rest)
   defp do_match([same | f_rest], [same | t_rest]), do: do_match(f_rest, t_rest)
   defp do_match(_, _), do: false
-
-  defp hex_pid(pid) do
-    pid
-    |> :erlang.pid_to_list()
-    |> List.to_string()
-    |> :erlang.phash2()
-    |> Integer.to_string(16)
-    |> String.downcase()
-  end
 end
