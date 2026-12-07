@@ -79,5 +79,6 @@ defmodule AshMqtt.Test.Fixtures.Domain do
     resource AshMqtt.Test.Fixtures.Device
     resource AshMqtt.Test.Fixtures.DeviceShadow
     resource AshMqtt.Test.Fixtures.Thing
+    resource AshMqtt.Test.Fixtures.ThingShadow
   end
 end

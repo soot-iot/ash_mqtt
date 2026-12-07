@@ -6,15 +6,16 @@ defmodule AshMqtt.Test.BrokerEnv do
   (mosquitto), matching `docker/docker-compose.yml`.
 
   Both brokers require authentication and enforce the authorization
-  rules generated from `AshMqtt.Test.Fixtures.Thing`. `provision!/1`
+  rules generated from `AshMqtt.Test.Fixtures.Thing` and
+  `AshMqtt.Test.Fixtures.ThingShadow`. `provision!/1`
   gets those rules into the broker the way an operator would.
   """
 
   alias AshMqtt.BrokerConfig
   alias AshMqtt.BrokerConfig.EMQX.Api
-  alias AshMqtt.Test.Fixtures.Thing
+  alias AshMqtt.Test.Fixtures.{Thing, ThingShadow}
 
-  @resources [Thing]
+  @resources [Thing, ThingShadow]
   @backend "backend"
 
   # username (= tenant) => password. Mirrors docker/mosquitto/entrypoint.sh.
@@ -282,6 +283,21 @@ defmodule AshMqtt.Test.BrokerEnv do
     opts = endpoint |> connect_opts(username, clientid) |> Keyword.put(:proto_ver, :v5)
     {:ok, pid} = :emqtt.start_link(opts)
     {:ok, _} = :emqtt.connect(pid)
+    :ok
+  end
+
+  @doc "Remove the retained messages on `topics` (as the backend user)."
+  @spec clear_retained!(endpoint(), [String.t()]) :: :ok
+  def clear_retained!(endpoint, topics) do
+    opts =
+      endpoint
+      |> connect_opts(@backend, "ash_mqtt_cleanup_" <> rand_hex())
+      |> Keyword.put(:proto_ver, :v5)
+
+    {:ok, pid} = :emqtt.start_link(opts)
+    {:ok, _} = :emqtt.connect(pid)
+    Enum.each(topics, &:emqtt.publish(pid, &1, %{}, "", qos: 1, retain: true))
+    :emqtt.disconnect(pid)
     :ok
   end
 

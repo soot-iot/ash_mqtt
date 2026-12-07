@@ -25,6 +25,11 @@ the project adheres to semantic versioning.
   (`:reconnect` option, `connected?/1`). `AshMqtt.Runtime.Listener`
   keeps serving across a broker restart, and stops when a client it
   was given dies.
+- `AshMqtt.Runtime.ShadowListener`, the backend side of `mqtt_shadow`:
+  stores what devices report through an `AshMqtt.Shadow.Store`,
+  publishes the delta against the desired state, answers `get`, and
+  `publish_desired/5` sends a desired state. `AshMqtt.Shadow.delta/2`
+  computes the delta.
 - Shared subscriptions: `share:` option of
   `AshMqtt.Runtime.Client.dispatch/4`; `AshMqtt.Runtime.Listener`
   subscribes under `$share/<share_group>/...` so several listeners run
@@ -88,6 +93,13 @@ the project adheres to semantic versioning.
   linked process under `:pid` in its state; `disconnect/1` must accept
   a connection that is already gone. The EMQTT transport forces
   `reconnect: 0` on `:emqtt` and defaults `connect_timeout` to 4 s.
+- Shadow topics: **`<base>/get` is now published by the device**
+  (direction `:outbound`; it was `:inbound`, a topic nothing used), so
+  the generated rules give devices publish instead of subscribe on it.
+  `delta` and `get` are no longer marked retained
+  (`AshMqtt.Shadow.Info.topics/1`).
+- `desired_attributes` / `reported_attributes` are applied by the
+  shadow listener when not empty; they were documentation only.
 - Two actions or commands of a resource can no longer share a name
   (per kind) or a topic pattern; both are compile errors.
 - Compile-time validation: an `action` must name an Ash action of the

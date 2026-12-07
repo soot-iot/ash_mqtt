@@ -6,8 +6,10 @@ defmodule AshMqtt do
       with QoS, retain, payload format and ACL policy, Ash actions
       exposed at MQTT topics, and commands sent to devices.
     * `AshMqtt.Shadow` — the `mqtt_shadow do … end` section, which
-      expands a base topic into the four conventional shadow topics
-      (`desired`, `reported`, `delta`, `get`).
+      declares a device shadow and its four topics (`desired`,
+      `reported`, `delta`, `get`). `AshMqtt.Runtime.ShadowListener` is
+      the backend side of the protocol, over an `AshMqtt.Shadow.Store`
+      the application provides.
     * `AshMqtt.BrokerConfig` — turns the declarations into grants, which
       `AshMqtt.BrokerConfig.Mosquitto` renders as an `acl_file` and
       `AshMqtt.BrokerConfig.EMQX` as an `acl.conf`

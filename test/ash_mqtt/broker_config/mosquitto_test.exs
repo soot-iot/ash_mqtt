@@ -67,7 +67,7 @@ defmodule AshMqtt.BrokerConfig.MosquittoTest do
 
       assert out =~ "pattern read tenants/%u/devices/+/shadow/desired\n"
       assert out =~ "pattern read tenants/%u/devices/+/shadow/delta\n"
-      assert out =~ "pattern read tenants/%u/devices/+/shadow/get\n"
+      assert out =~ "pattern write tenants/%u/devices/+/shadow/get\n"
       assert out =~ "pattern write tenants/%u/devices/+/shadow/reported\n"
     end
 

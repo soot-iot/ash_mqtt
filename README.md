@@ -10,8 +10,11 @@ the declarations, serve the actions and send the commands at runtime.
   devices (both optionally request/response over MQTT 5 response topics
   and correlation data).
 * **`AshMqtt.Shadow`** adds an `mqtt_shadow do … end` section that
-  expands a base pattern into the four conventional shadow topics
-  (`desired`, `reported`, `delta`, `get`).
+  declares a device shadow: a base pattern expanded into the four
+  shadow topics (`desired`, `reported`, `delta`, `get`).
+  **`AshMqtt.Runtime.ShadowListener`** is the backend side of that
+  protocol; the state itself lives in your application, behind an
+  `AshMqtt.Shadow.Store`.
 * **`AshMqtt.BrokerConfig.Mosquitto`** and
   **`AshMqtt.BrokerConfig.EMQX`** render the declarations into a
   Mosquitto `acl_file` and an EMQX `acl.conf`;
@@ -269,6 +272,74 @@ children = [
   `{"ok": true, "result": ...}` or
   `{"ok": false, "error": {"class": ..., "errors": [...]}}`.
 
+### Device shadows
+
+A shadow is two documents per device: `desired`, which the backend
+sets, and `reported`, which the device sends. `mqtt_shadow` declares
+the topics they travel on:
+
+| topic             | published by | content                                               |
+|-------------------|--------------|-------------------------------------------------------|
+| `<base>/desired`  | backend      | the complete desired state                            |
+| `<base>/delta`    | backend      | the desired attributes whose reported value differs   |
+| `<base>/reported` | device       | the device's complete reported state                  |
+| `<base>/get`      | device       | a request to be sent the desired state (payload unused) |
+
+`desired` and `reported` are published with the section's `retain`
+(default `true`), `delta` and `get` never retained. All payloads are
+maps in the section's `payload_format`.
+
+`ash_mqtt` does not store shadows. You give the listener a module that
+does:
+
+```elixir
+defmodule MyApp.ShadowStore do
+  @behaviour AshMqtt.Shadow.Store
+
+  @impl true
+  def fetch(_resource, %{tenant_id: tenant, device_id: device}) do
+    # {:ok, %{desired: map, reported: map}} | {:error, reason}
+  end
+
+  @impl true
+  def put_reported(_resource, %{tenant_id: tenant, device_id: device}, reported) do
+    # store, then {:ok, %{desired: map, reported: map}} | {:error, reason}
+  end
+end
+
+children = [
+  {AshMqtt.Runtime.ShadowListener,
+   resources: [MyApp.Device.Shadow],
+   store: MyApp.ShadowStore,
+   transport: AshMqtt.Runtime.Transport.EMQTT,
+   transport_opts: [...]}
+]
+```
+
+* When a device publishes `reported`, the listener stores it through
+  `put_reported/3` and, if `AshMqtt.Shadow.delta(desired, reported)` is
+  not empty, publishes that on `delta`. Only top-level keys are
+  compared.
+* When a device publishes `get`, the listener publishes the stored
+  desired state on `desired`.
+* When your application changes the desired state, it calls
+  `AshMqtt.Runtime.ShadowListener.publish_desired(client, MyApp.Device.Shadow, vars, desired)`.
+* A non-empty `reported_attributes` restricts what is stored from a
+  report, a non-empty `desired_attributes` what is sent on `desired`
+  and `delta`; `publish_desired/5` refuses other keys.
+* The listener takes `client:`, `share_group:` and `reconnect:` like
+  the action listener and shares its subscriptions the same way.
+
+This is the protocol `SootDeviceProtocol.Shadow.Sync` speaks on the
+device. In a Soot application the state is `SootCore.DeviceShadow`;
+the store module that maps topic variables to that resource belongs
+to the application (or to `soot`), not to this library.
+
+The section's `acl` covers all four topics. Under the default
+`:tenant_isolated` every client of a tenant can read the desired and
+write the reported state of all the tenant's devices; use
+`acl :device_owned` for per-device shadows.
+
 ### Using declarations from a client
 
 ```elixir
@@ -374,9 +445,9 @@ GCC 15 (Ubuntu 26.04); CI is pinned to `ubuntu-24.04` for that reason.
 * Nothing is buffered while the client is disconnected, and by default
   each connection is a fresh MQTT session: requests published while
   no listener was connected are not served later.
-* The shadow extension declares topics (and their broker rules); it
-  does not compute deltas or store shadow state.
-* `desired_attributes` / `reported_attributes` are descriptive only.
+* Shadow state is not stored by this library; see "Device shadows".
+  Deltas compare top-level keys only, and there are no shadow versions
+  or timestamps on the wire.
 
 ## Tests
 
@@ -400,7 +471,8 @@ excluded from plain `mix test`.
 # Mosquitto loads its ACL file at start, so render it first.
 MIX_ENV=test mix ash_mqtt.gen.mosquitto_acl \
   --out docker/mosquitto/mosquitto.acl --backend-user backend \
-  --resource AshMqtt.Test.Fixtures.Thing
+  --resource AshMqtt.Test.Fixtures.Thing \
+  --resource AshMqtt.Test.Fixtures.ThingShadow
 
 docker compose -f docker/docker-compose.yml up -d --wait
 
@@ -417,7 +489,7 @@ fixture's declarations, re-render and
 suite pushes the rules itself.
 
 * `broker_enforcement_integration_test.exs` gets the rules generated
-  from `AshMqtt.Test.Fixtures.Thing` into the broker the way an
+  from `AshMqtt.Test.Fixtures.Thing` and `ThingShadow` into the broker the way an
   operator does (EMQX: `mix ash_mqtt.gen.emqx_acl` then
   `mix ash_mqtt.push.emqx_acl` over the REST API; Mosquitto: the
   rendered `acl_file`) and checks with real clients what is delivered:
@@ -426,9 +498,20 @@ suite pushes the rules itself.
   and client ids that look like wildcards, and unauthenticated
   connects. It then serves the fixture's actions through
   `AshMqtt.Runtime.Listener` and calls them from device clients.
+  It also covers commands (a simulated device answers the backend's
+  `send_command`; other devices can neither receive its commands nor
+  answer for it) and several listeners in a share group.
+* `shadow_integration_test.exs` runs `AshMqtt.Runtime.ShadowListener`
+  against a simulated device that follows the device-side shadow
+  protocol: desired to reported, deltas, `get`, and the rules that keep
+  other devices out.
 * `runtime_integration_test.exs` exercises the client and the `:emqtt`
   transport: lifecycle, QoS 0/1, wildcards, retained messages, MQTT 5
-  properties, `invoke`/`dispatch` request-reply.
+  properties, `invoke`/`dispatch` request-reply, shared subscriptions,
+  and reconnecting after the broker drops the connection. With
+  `MQTT_BROKER_RESTART_CMD` set to a command that restarts the broker
+  (`docker compose -f docker/docker-compose.yml restart emqx`) it also
+  restarts the broker under the client.
 
 CI (`.github/workflows/ci.yml`) runs static checks plus the unit suite,
 and the integration suite against EMQX 6.3, EMQX 5.10 and Mosquitto 2.1.

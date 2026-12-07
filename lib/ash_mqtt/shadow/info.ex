@@ -6,8 +6,9 @@ defmodule AshMqtt.Shadow.Info do
       AshMqtt.Shadow.Info.topics(MyApp.Device.Shadow)
 
   `topics/1` returns four `AshMqtt.Resource.Topic` structs (with
-  pattern, qos, retain, payload_format, acl, and the conventional
-  direction for each suffix) — the same struct shape produced by the
+  pattern, qos, retain, payload_format, acl, and the direction of each
+  suffix: the device subscribes to `desired` and `delta` and publishes
+  `reported` and `get`) — the same struct shape produced by the
   `mqtt do …` DSL, so the same broker-config renderers can consume both
   surfaces uniformly.
   """
@@ -18,12 +19,15 @@ defmodule AshMqtt.Shadow.Info do
 
   alias AshMqtt.Resource.Topic
 
-  @suffix_directions %{
-    "desired" => :inbound,
-    "reported" => :outbound,
-    "delta" => :inbound,
-    "get" => :inbound
-  }
+  # {suffix, direction from the device's side, retained?}. `delta` is
+  # only valid at the moment it is computed and `get` is a request, so
+  # neither is ever retained.
+  @suffixes [
+    {"desired", :inbound, true},
+    {"reported", :outbound, true},
+    {"delta", :inbound, false},
+    {"get", :outbound, false}
+  ]
 
   @doc "Whether the resource declared an `mqtt_shadow` section at all."
   @spec declared?(module()) :: boolean()
@@ -53,13 +57,13 @@ defmodule AshMqtt.Shadow.Info do
           :error -> nil
         end
 
-      for {suffix, direction} <- @suffix_directions do
+      for {suffix, direction, retained?} <- @suffixes do
         %Topic{
           pattern: base <> "/" <> suffix,
           as: shadow_as(as, suffix),
           direction: direction,
           qos: qos,
-          retain: retain,
+          retain: retained? and retain,
           payload_format: fmt,
           acl: acl
         }

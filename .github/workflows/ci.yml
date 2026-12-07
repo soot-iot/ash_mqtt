@@ -114,6 +114,7 @@ jobs:
           --out docker/mosquitto/mosquitto.acl
           --backend-user backend
           --resource AshMqtt.Test.Fixtures.Thing
+          --resource AshMqtt.Test.Fixtures.ThingShadow
       - name: Start MQTT broker
         run: |
           if [ -z "$EMQX_IMAGE" ]; then unset EMQX_IMAGE; fi

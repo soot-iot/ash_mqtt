@@ -1,6 +1,8 @@
 defmodule AshMqtt.ShadowTest do
   use ExUnit.Case, async: true
 
+  doctest AshMqtt.Shadow
+
   alias AshMqtt.Shadow.Info
   alias AshMqtt.Test.Fixtures.{Device, DeviceShadow}
 
@@ -32,22 +34,32 @@ defmodule AshMqtt.ShadowTest do
              ]
     end
 
-    test "directions follow the AWS/Azure shadow convention", %{topics: topics} do
+    test "the backend publishes desired and delta, the device reported and get", %{
+      topics: topics
+    } do
       by_pattern = Map.new(topics, &{&1.pattern, &1.direction})
 
-      # Backend publishes desired and delta and responds to get;
-      # device publishes reported.
       assert by_pattern["tenants/:tenant_id/devices/:device_id/shadow/desired"] == :inbound
       assert by_pattern["tenants/:tenant_id/devices/:device_id/shadow/delta"] == :inbound
-      assert by_pattern["tenants/:tenant_id/devices/:device_id/shadow/get"] == :inbound
+      assert by_pattern["tenants/:tenant_id/devices/:device_id/shadow/get"] == :outbound
       assert by_pattern["tenants/:tenant_id/devices/:device_id/shadow/reported"] == :outbound
     end
 
-    test "every topic carries the section-level qos/retain/payload_format/acl", %{topics: topics} do
+    test "every topic carries the section-level qos/payload_format/acl", %{topics: topics} do
       assert Enum.all?(topics, &(&1.qos == 1))
-      assert Enum.all?(topics, &(&1.retain == true))
       assert Enum.all?(topics, &(&1.payload_format == :json))
       assert Enum.all?(topics, &(&1.acl == :tenant_isolated))
+    end
+
+    test "desired and reported take the section's retain; delta and get are never retained", %{
+      topics: topics
+    } do
+      assert Map.new(topics, &{&1.as, &1.retain}) == %{
+               device_shadow_desired: true,
+               device_shadow_reported: true,
+               device_shadow_delta: false,
+               device_shadow_get: false
+             }
     end
 
     test "as: prefix is honoured in the topic short names", %{topics: topics} do
@@ -59,6 +71,29 @@ defmodule AshMqtt.ShadowTest do
                :device_shadow_get,
                :device_shadow_reported
              ]
+    end
+  end
+
+  describe "delta/2" do
+    alias AshMqtt.Shadow
+
+    test "is the desired keys that are missing or different in reported" do
+      assert Shadow.delta(%{"a" => 1, "b" => 2, "c" => 3}, %{"a" => 1, "b" => 20}) ==
+               %{"b" => 2, "c" => 3}
+    end
+
+    test "ignores keys only the device reports, and key type" do
+      assert Shadow.delta(%{a: 1}, %{"a" => 1, "uptime" => 5}) == %{}
+      assert Shadow.delta(%{"a" => 1}, %{a: 2}) == %{"a" => 1}
+    end
+
+    test "a desired nil differs from an absent key; nested maps are compared whole" do
+      assert Shadow.delta(%{"a" => nil}, %{}) == %{"a" => nil}
+      assert Shadow.delta(%{"a" => nil}, %{"a" => nil}) == %{}
+
+      assert Shadow.delta(%{"net" => %{"dhcp" => true, "mtu" => 1500}}, %{
+               "net" => %{"dhcp" => true, "mtu" => 1400}
+             }) == %{"net" => %{"dhcp" => true, "mtu" => 1500}}
     end
   end
 
