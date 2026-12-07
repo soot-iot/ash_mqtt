@@ -18,9 +18,14 @@ defmodule Mix.Tasks.AshMqtt.Gen.EmqxAcl do
   everything. `--no-deny-unmatched` leaves out the closing
   `{deny, all}.` rule.
 
+  `--identity certificate` binds `:device_id` to the common name of the
+  client's TLS certificate (`${cert_common_name}`) instead of the
+  client id.
+
   Mount the file as EMQX's `etc/acl.conf`, or load it into a running
   broker with `mix ash_mqtt.push.emqx_acl`. See
-  `AshMqtt.BrokerConfig.EMQX`.
+  `AshMqtt.BrokerConfig.EMQX`, and `mix ash_mqtt.gen.emqx_auth` for the
+  authentication side.
   """
 
   use Mix.Task
@@ -29,7 +34,8 @@ defmodule Mix.Tasks.AshMqtt.Gen.EmqxAcl do
     out: :string,
     resource: [:string, :keep],
     backend_user: [:string, :keep],
-    deny_unmatched: :boolean
+    deny_unmatched: :boolean,
+    identity: :string
   ]
 
   @impl Mix.Task
@@ -46,12 +52,22 @@ defmodule Mix.Tasks.AshMqtt.Gen.EmqxAcl do
 
     render_opts = [
       backend_users: Keyword.get_values(opts, :backend_user),
-      deny_unmatched: Keyword.get(opts, :deny_unmatched, true)
+      deny_unmatched: Keyword.get(opts, :deny_unmatched, true),
+      identity: identity!(opts)
     ]
 
     File.mkdir_p!(Path.dirname(out))
     File.write!(out, AshMqtt.BrokerConfig.EMQX.render(resources, render_opts))
     Mix.shell().info("wrote #{out}")
+  end
+
+  @doc false
+  def identity!(opts) do
+    case Keyword.get(opts, :identity, "credentials") do
+      "credentials" -> :credentials
+      "certificate" -> :certificate
+      other -> Mix.raise("--identity must be credentials or certificate, got: #{other}")
+    end
   end
 
   @doc false

@@ -36,6 +36,12 @@ defmodule AshMqtt.Topic do
 
   @identity_variables [:tenant_id, :device_id]
 
+  @typedoc """
+  Where the broker takes a device's identity from: the CONNECT packet
+  (`:credentials`) or the client's TLS certificate (`:certificate`).
+  """
+  @type identity :: :credentials | :certificate
+
   @doc "The placeholder names that can be bound to the client's identity."
   @spec identity_variables() :: [:tenant_id | :device_id, ...]
   def identity_variables, do: @identity_variables
@@ -65,14 +71,31 @@ defmodule AshMqtt.Topic do
   |--------------|-----------|---------------|
   | `:tenant_id` | `%u`      | `${username}` |
   | `:device_id` | `%c`      | `${clientid}` |
+
+  `identity` says where the broker gets the device's identity from.
+  The table above is `:credentials` (the default): what the client
+  sent in its CONNECT packet. With `:certificate` the device id is
+  taken from the common name of the client's TLS certificate instead:
+
+  | placeholder  | Mosquitto                 | EMQX                  |
+  |--------------|---------------------------|-----------------------|
+  | `:tenant_id` | cannot be bound (raises)  | `${username}`         |
+  | `:device_id` | `%u`                      | `${cert_common_name}` |
+
+  On Mosquitto that requires `use_identity_as_username true` on the
+  listener, which makes the certificate's common name the username;
+  nothing is left to carry the tenant, so asking to bind `:tenant_id`
+  raises `ArgumentError`. See `AshMqtt.BrokerConfig.Mosquitto` and
+  `AshMqtt.BrokerConfig.EMQX`.
   """
-  @spec render(AshMqtt.pattern(), :mosquitto | :emqx, [atom()]) :: String.t()
-  def render(pattern, broker, bind \\ @identity_variables)
-      when broker in [:mosquitto, :emqx] and is_list(bind) do
+  @spec render(AshMqtt.pattern(), :mosquitto | :emqx, [atom()], identity()) :: String.t()
+  def render(pattern, broker, bind \\ @identity_variables, identity \\ :credentials)
+      when broker in [:mosquitto, :emqx] and is_list(bind) and
+             identity in [:credentials, :certificate] do
     bound = Enum.map(bind, &Atom.to_string/1)
 
     substitute(pattern, fn name ->
-      if name in bound, do: identity_var(broker, name), else: "+"
+      if name in bound, do: identity_var(broker, identity, name), else: "+"
     end)
   end
 
@@ -166,9 +189,18 @@ defmodule AshMqtt.Topic do
     end)
   end
 
-  defp identity_var(:mosquitto, "tenant_id"), do: "%u"
-  defp identity_var(:mosquitto, "device_id"), do: "%c"
-  defp identity_var(:emqx, "tenant_id"), do: "${username}"
-  defp identity_var(:emqx, "device_id"), do: "${clientid}"
-  defp identity_var(_, _), do: "+"
+  defp identity_var(:mosquitto, :credentials, "tenant_id"), do: "%u"
+  defp identity_var(:mosquitto, :credentials, "device_id"), do: "%c"
+  defp identity_var(:mosquitto, :certificate, "device_id"), do: "%u"
+
+  defp identity_var(:mosquitto, :certificate, "tenant_id") do
+    raise ArgumentError,
+          "Mosquitto cannot bind :tenant_id when devices are identified by their " <>
+            "certificate: the username is the certificate's common name (the device id)"
+  end
+
+  defp identity_var(:emqx, _identity, "tenant_id"), do: "${username}"
+  defp identity_var(:emqx, :credentials, "device_id"), do: "${clientid}"
+  defp identity_var(:emqx, :certificate, "device_id"), do: "${cert_common_name}"
+  defp identity_var(_, _, _), do: "+"
 end

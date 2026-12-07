@@ -14,6 +14,15 @@ defmodule Mix.Tasks.AshMqtt.Gen.MosquittoAcl do
   `readwrite #`. Pass `--resource` once per resource. Modules must be loadable —
   `Mix.Task.run("app.start")` is invoked for you.
 
+  `--identity certificate` renders the rules for devices that
+  authenticate with a client certificate on a listener with
+  `use_identity_as_username true` (the device id is the certificate's
+  common name; the tenant cannot be bound). Declarations that need the
+  tenant make the task fail unless `--omit-unenforceable` is given,
+  which leaves them out. Read `AshMqtt.BrokerConfig.Mosquitto` before
+  choosing: the default rules do not isolate the devices of one tenant
+  from each other.
+
   `--out` defaults to `mosquitto.acl` inside the directory configured as
   `config :ash_mqtt, broker_config_dir: ...` (`priv/broker` when unset;
   `mix ash_mqtt.install` writes that config).
@@ -21,7 +30,13 @@ defmodule Mix.Tasks.AshMqtt.Gen.MosquittoAcl do
 
   use Mix.Task
 
-  @switches [out: :string, resource: [:string, :keep], backend_user: [:string, :keep]]
+  @switches [
+    out: :string,
+    resource: [:string, :keep],
+    backend_user: [:string, :keep],
+    identity: :string,
+    omit_unenforceable: :boolean
+  ]
 
   @impl Mix.Task
   def run(args) do
@@ -35,13 +50,21 @@ defmodule Mix.Tasks.AshMqtt.Gen.MosquittoAcl do
       Mix.raise("at least one --resource <module> is required")
     end
 
-    File.mkdir_p!(Path.dirname(out))
-    backend_users = Keyword.get_values(opts, :backend_user)
+    render_opts = [
+      backend_users: Keyword.get_values(opts, :backend_user),
+      identity: Mix.Tasks.AshMqtt.Gen.EmqxAcl.identity!(opts),
+      unenforceable: if(opts[:omit_unenforceable], do: :omit, else: :raise)
+    ]
 
-    File.write!(
-      out,
-      AshMqtt.BrokerConfig.Mosquitto.render(resources, backend_users: backend_users)
-    )
+    body =
+      try do
+        AshMqtt.BrokerConfig.Mosquitto.render(resources, render_opts)
+      rescue
+        e in ArgumentError -> Mix.raise(Exception.message(e))
+      end
+
+    File.mkdir_p!(Path.dirname(out))
+    File.write!(out, body)
 
     Mix.shell().info("wrote #{out}")
   end

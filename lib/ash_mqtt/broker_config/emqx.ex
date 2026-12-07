@@ -28,11 +28,47 @@ defmodule AshMqtt.BrokerConfig.EMQX do
   ## What the broker has to provide
 
   The rules are only as good as the identity behind `${username}` and
-  `${clientid}`: enable an authenticator (anonymous clients would
-  otherwise match rules that have no placeholder) and make sure a
-  client cannot choose another tenant's username or another device's
-  client id (for example mutual TLS with `peer_cert_as_username` /
-  `peer_cert_as_clientid` on the listener).
+  `${clientid}`: both are whatever the client wrote into its CONNECT
+  packet unless the broker's authentication checks them. Enable an
+  authenticator (anonymous clients would otherwise match rules that
+  have no placeholder) that refuses a client claiming another tenant's
+  username or another device's client id.
+
+  For devices that authenticate with a TLS client certificate,
+  `AshMqtt.BrokerConfig.EMQX.Auth` generates that side of the
+  configuration: an HTTP authenticator that sends the claimed client
+  id and username together with the certificate's common name and
+  subject to the backend, which decides, and a listener that requires
+  a client certificate.
+
+  ## Binding the device id to the certificate
+
+  With `identity: :certificate` the rules do not use the client id at
+  all. `:device_id` renders as `${cert_common_name}`, the common name
+  of the certificate the client presented on a TLS listener:
+
+      {allow, all, publish, ["tenants/${username}/devices/${cert_common_name}/up"]}.
+
+  A device then reaches only the topics of the device its certificate
+  names, whatever client id it claims and whether or not the
+  authenticator is in place. A client without a certificate (any
+  client on a plain TCP listener) matches none of these rules. This is
+  a second line behind the authenticator, not a replacement: the
+  tenant is still `${username}`, which only the authenticator can
+  vouch for, so without it a device could claim another tenant's
+  username and use that tenant's `:tenant_isolated` topics (never
+  another device's `:device_owned` ones), or claim a `:backend_users`
+  name.
+
+  The certificate authority is trusted not to issue a common name
+  containing `+`, `#` or `/`; unlike for username and client id there
+  is no rule that can refuse such a client (see below).
+
+  EMQX's documentation lists only `${clientid}`, `${username}` and
+  `${client_attrs.NAME}` as topic placeholders of the file source.
+  `${cert_common_name}` is accepted there by EMQX 5.10 and 6.3 (it is
+  in the allowed variables of `emqx_authz_rule`), and this library's
+  integration suite checks on both versions that it is enforced.
 
   EMQX 5.x substitutes placeholder values into the rule's topic filter
   as they are, so a client that manages to authenticate with the
@@ -81,12 +117,17 @@ defmodule AshMqtt.BrokerConfig.EMQX do
 
     * `:backend_users` — usernames allowed everything (default `[]`).
     * `:deny_unmatched` — end with a deny-all rule (default `true`).
+    * `:identity` — `:credentials` (default) binds `:device_id` to the
+      client id, `:certificate` to the common name of the client's
+      certificate (see the module documentation).
 
   The first two rules are always the identity guards described in the
   module documentation.
   """
   @spec rules([module()], keyword()) :: [rule()]
   def rules(resources, opts \\ []) when is_list(resources) do
+    identity = identity!(opts)
+
     backend =
       opts
       |> Keyword.get(:backend_users, [])
@@ -109,7 +150,7 @@ defmodule AshMqtt.BrokerConfig.EMQX do
           permission: :allow,
           who: :all,
           action: grant.access,
-          topics: [AshMqtt.Topic.render(grant.pattern, :emqx, grant.bind)],
+          topics: [AshMqtt.Topic.render(grant.pattern, :emqx, grant.bind, identity)],
           resource: grant.resource
         }
       end)
@@ -120,6 +161,17 @@ defmodule AshMqtt.BrokerConfig.EMQX do
         else: []
 
     identity_guards() ++ backend ++ grants ++ terminal
+  end
+
+  defp identity!(opts) do
+    case Keyword.get(opts, :identity, :credentials) do
+      identity when identity in [:credentials, :certificate] ->
+        identity
+
+      other ->
+        raise ArgumentError,
+              ":identity must be :credentials or :certificate, got: #{inspect(other)}"
+    end
   end
 
   @unsafe_identity "[+#/]"

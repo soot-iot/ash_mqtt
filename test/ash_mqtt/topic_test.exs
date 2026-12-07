@@ -40,6 +40,20 @@ defmodule AshMqtt.TopicTest do
       assert AshMqtt.Topic.render(pattern, :emqx, []) == "tenants/+/devices/+/up"
     end
 
+    test "identity: :certificate takes the device id from the certificate" do
+      pattern = "tenants/:tenant_id/devices/:device_id/up"
+
+      assert AshMqtt.Topic.render(pattern, :emqx, [:tenant_id, :device_id], :certificate) ==
+               "tenants/${username}/devices/${cert_common_name}/up"
+
+      assert AshMqtt.Topic.render(pattern, :mosquitto, [:device_id], :certificate) ==
+               "tenants/+/devices/%u/up"
+
+      assert_raise ArgumentError, ~r/cannot bind :tenant_id/, fn ->
+        AshMqtt.Topic.render(pattern, :mosquitto, [:tenant_id, :device_id], :certificate)
+      end
+    end
+
     test "a non-identity placeholder is never bound" do
       assert AshMqtt.Topic.render("a/:stream", :emqx, [:stream]) == "a/+"
     end

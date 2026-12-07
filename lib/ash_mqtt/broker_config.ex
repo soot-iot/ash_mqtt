@@ -13,7 +13,10 @@ defmodule AshMqtt.BrokerConfig do
   device id as the MQTT client id (`AshMqtt.Topic` maps `:tenant_id` and
   `:device_id` onto them). It is the broker's authentication setup that
   has to guarantee those two values; the rules only compare against
-  them. The backend that serves the declared actions needs access to
+  them, and a client chooses both itself unless the broker checks
+  them. For devices that authenticate with a TLS client certificate see
+  `AshMqtt.BrokerConfig.EMQX.Auth` and the `identity: :certificate`
+  option of both renderers. The backend that serves the declared actions needs access to
   every tenant's topics and is granted it separately, with the
   renderers' `:backend_users` option or the broker's own superuser
   mechanism.

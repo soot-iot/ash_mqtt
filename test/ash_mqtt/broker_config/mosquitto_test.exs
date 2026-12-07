@@ -2,7 +2,7 @@ defmodule AshMqtt.BrokerConfig.MosquittoTest do
   use ExUnit.Case, async: true
 
   alias AshMqtt.BrokerConfig.Mosquitto
-  alias AshMqtt.Test.Fixtures.{Device, DeviceShadow, Thing}
+  alias AshMqtt.Test.Fixtures.{Device, DeviceShadow, Thing, ThingShadow}
 
   describe "render/2" do
     test "starts with a generated-by header that names the resources" do
@@ -20,7 +20,7 @@ defmodule AshMqtt.BrokerConfig.MosquittoTest do
 
       refute out
              |> String.split("\n")
-             |> Enum.reject(&(&1 =~ "/commands/"))
+             |> Enum.reject(&(String.starts_with?(&1, "#") or &1 =~ "/commands/"))
              |> Enum.any?(&(&1 =~ "%c"))
     end
 
@@ -118,6 +118,76 @@ defmodule AshMqtt.BrokerConfig.MosquittoTest do
     test "rejects a backend user that would break the file format" do
       assert_raise ArgumentError, fn ->
         Mosquitto.render([Device], backend_users: ["a\nuser b"])
+      end
+    end
+  end
+
+  describe "identity" do
+    test "the default header says that the client id is not authenticated" do
+      out = Mosquitto.render([Thing])
+      assert out =~ "# Device identity: username (%u) = tenant, client id (%c) = device."
+      assert out =~ "they do NOT keep a"
+      assert out == Mosquitto.render([Thing], identity: :credentials)
+    end
+
+    test ":certificate binds :device_id to %u and leaves the tenant open" do
+      out = Mosquitto.render([ThingShadow], identity: :certificate)
+
+      assert out =~ "use_identity_as_username true"
+      assert out =~ "The tenant is NOT bound"
+      assert out =~ "pattern read tenants/+/devices/%u/shadow/desired\n"
+      assert out =~ "pattern write tenants/+/devices/%u/shadow/reported\n"
+      refute out =~ "%c"
+    end
+
+    test ":certificate refuses declarations that need the tenant, naming them" do
+      error =
+        assert_raise ArgumentError, fn -> Mosquitto.render([Thing], identity: :certificate) end
+
+      assert error.message =~ "identity: :certificate"
+      assert error.message =~ "topic :presence (:tenant_isolated, all)"
+      assert error.message =~ "action :list_mine (:tenant_isolated, publish)"
+      assert error.message =~ "command :locate (:tenant_isolated, subscribe)"
+      # the owner side of a public topic that has no :device_id
+      assert error.message =~ "topic :announcements (:public_subscribe, publish)"
+      refute error.message =~ "telemetry"
+    end
+
+    test ":certificate with unenforceable: :omit leaves them out and says so" do
+      out =
+        Mosquitto.render([Thing],
+          identity: :certificate,
+          unenforceable: :omit,
+          backend_users: ["backend"]
+        )
+
+      assert out =~ "pattern write tenants/+/devices/%u/telemetry\n"
+      assert out =~ "pattern read tenants/+/devices/%u/cmd/reboot\n"
+      # public sides bind nothing and stay
+      assert out =~ "pattern read tenants/+/announcements\n"
+      assert out =~ "pattern write tenants/+/feedback\n"
+
+      assert out =~
+               "# not enforceable without a tenant identity, left out: " <>
+                 "topic :presence (:tenant_isolated, all): tenants/:tenant_id/devices/:device_id/presence\n"
+
+      rules = out |> String.split("\n") |> Enum.reject(&String.starts_with?(&1, "#"))
+      refute Enum.any?(rules, &(&1 =~ "presence"))
+      refute Enum.any?(rules, &(&1 =~ "actions/list"))
+      refute Enum.any?(rules, &(&1 =~ "cmd/locate"))
+      refute Enum.any?(rules, &(&1 =~ "%c"))
+      # no rule binds the username to the tenant position
+      refute Enum.any?(rules, &(&1 =~ "tenants/%u"))
+      assert out =~ "user backend\ntopic readwrite #\n"
+    end
+
+    test "unknown option values are refused" do
+      assert_raise ArgumentError, ~r/:identity/, fn ->
+        Mosquitto.render([Thing], identity: :mtls)
+      end
+
+      assert_raise ArgumentError, ~r/:unenforceable/, fn ->
+        Mosquitto.render([Thing], identity: :certificate, unenforceable: :ignore)
       end
     end
   end
