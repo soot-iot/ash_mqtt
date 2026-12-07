@@ -31,9 +31,10 @@ the project adheres to semantic versioning.
   `publish_desired/5` sends a desired state. `AshMqtt.Shadow.delta/2`
   computes the delta.
 - Shared subscriptions: `share:` option of
-  `AshMqtt.Runtime.Client.dispatch/4`; `AshMqtt.Runtime.Listener`
-  subscribes under `$share/<share_group>/...` so several listeners run
-  each request once.
+  `AshMqtt.Runtime.Client.dispatch/4`; with a `:share_group`,
+  `AshMqtt.Runtime.Listener` subscribes under
+  `$share/<share_group>/...` so several listeners run each request
+  once.
 - `AshMqtt.Runtime.Listener` serves declared actions: it subscribes to
   the action topics, turns each message into a call of the Ash action
   (topic placeholders as trusted input, `AshMqtt.Actor` as actor,
@@ -80,10 +81,28 @@ the project adheres to semantic versioning.
   granted when the topic's `direction` includes it.
 - Action topics are publish-only for devices and `<topic>/reply/+` is
   subscribe-only (both were read-write).
-- **`AshMqtt.Runtime.Listener` subscribes with shared subscriptions by
-  default** (group `"ash_mqtt"`). Pass `share_group: false` for the
-  previous behaviour. On Mosquitto pick a group name devices do not
-  know, see `AshMqtt.BrokerConfig.Mosquitto`.
+- **Breaking: `mqtt_shadow` defaults to `acl :device_owned`** (it was
+  `:tenant_isolated`). A shadow belongs to one device: by default a
+  device now reaches only its own four shadow topics, and `base` needs
+  a `:device_id` placeholder (compile error otherwise). Under the old
+  default every client of a tenant could read the desired state and
+  write the reported state of every device of that tenant. Declare
+  `acl :tenant_isolated` to keep that; regenerate and reload the
+  broker rules either way.
+- **Breaking: listeners do not use shared subscriptions unless given
+  a `:share_group`.** There is no default group any more (earlier in
+  this cycle it was `"ash_mqtt"`) and
+  `AshMqtt.Runtime.Listener.default_share_group/0` is gone. Several
+  `AshMqtt.Runtime.Listener`s without a common `:share_group` each run
+  every request, so a multi-node backend has to set one. See
+  "Security" for why, and `AshMqtt.Runtime.ShadowListener` ("Ordering")
+  for why shadow listeners should normally not share at all.
+- `AshMqtt.Runtime.Transport.EMQTT` is compiled without its calls into
+  `:emqtt` when that optional dependency is absent, so depending on
+  `ash_mqtt` without `emqtt` no longer prints `:emqtt.* is undefined`
+  warnings. Using the transport without it raises an error naming the
+  missing dependency (`connect/2` used to return
+  `{:error, :emqtt_not_available}`).
 - A lost connection no longer takes the client process down: it
   reconnects. `publish/4`, `invoke/3` and `dispatch/4` return
   `{:error, :disconnected}` in the meantime. `reconnect: false` stops
@@ -127,6 +146,19 @@ the project adheres to semantic versioning.
 - The `--example` flag of `mix ash_mqtt.install`, which did nothing.
 
 ### Security
+- A Mosquitto `acl_file` cannot refuse a subscription (Mosquitto up to
+  2.1 checks it on delivery only; `deny` lines for `$share/#` change
+  nothing), so any authenticated device can join a shared-subscription
+  group whose name it knows. It is delivered nothing, but the requests
+  the broker assigns to it are dropped: with the previous default
+  group every device could make backend actions go unanswered.
+  Listeners now share only under an explicit `:share_group`, which on
+  Mosquitto has to be a secret (a long random string). EMQX refuses
+  the device's subscription, so any name is safe there.
+- With a shared subscription two reports of one device could reach two
+  shadow listeners and be stored in the wrong order, leaving an older
+  reported state in the store. Unshared (now the default) every
+  listener receives a device's reports in the order they were sent.
 - The EMQX file starts with rules that deny everything to clients
   whose username or client id contains `+`, `#` or `/`. EMQX 5.10
   substitutes `${username}` / `${clientid}` into the rule's topic

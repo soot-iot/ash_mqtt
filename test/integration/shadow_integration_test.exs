@@ -2,7 +2,7 @@ defmodule AshMqtt.ShadowIntegrationTest do
   @moduledoc """
   `AshMqtt.Runtime.ShadowListener` against a real broker and a
   simulated device, with the broker enforcing the rules generated from
-  `AshMqtt.Test.Fixtures.ThingShadow` (`acl :device_owned`).
+  `AshMqtt.Test.Fixtures.ThingShadow` (the default `acl`, `:device_owned`).
 
   The simulated device does what `SootDeviceProtocol.Shadow.Sync` does:
   it subscribes to `<base>/desired` and `<base>/delta`, runs a handler
@@ -59,12 +59,27 @@ defmodule AshMqtt.ShadowIntegrationTest do
     client
   end
 
+  defmodule TracingStore do
+    @moduledoc false
+    # ShadowStore, telling the test which listener wrote what.
+    @behaviour AshMqtt.Shadow.Store
+
+    @impl true
+    defdelegate fetch(resource, vars), to: ShadowStore
+
+    @impl true
+    def put_reported(resource, vars, reported) do
+      send(:persistent_term.get(__MODULE__), {:put_reported, self(), reported})
+      ShadowStore.put_reported(resource, vars, reported)
+    end
+  end
+
   defp start_listener!(ctx, opts \\ []) do
     client = connect!(ctx, "backend", "shadow-" <> BrokerEnv.rand_hex(4))
 
     {:ok, listener} =
       ShadowListener.start_link(
-        [resources: [ThingShadow], store: ShadowStore, client: client] ++ opts
+        Keyword.merge([resources: [ThingShadow], store: ShadowStore, client: client], opts)
       )
 
     on_exit(fn -> BrokerEnv.stop(listener) end)
@@ -231,26 +246,55 @@ defmodule AshMqtt.ShadowIntegrationTest do
   end
 
   describe "several shadow listeners" do
+    # By default every listener gets every report, in the order the
+    # device sent them, so the store ends on the device's last report.
+    test "by default each of them handles every report, in the device's order", ctx do
+      :persistent_term.put(TracingStore, self())
+      on_exit(fn -> :persistent_term.erase(TracingStore) end)
+
+      listeners = for _ <- 1..3, do: start_listener!(ctx, store: TracingStore)
+      device = connect!(ctx, "acme", ctx.d1)
+      last = 60
+
+      for n <- 1..last do
+        :ok = Client.publish(device, ctx.base <> "/reported", ~s({"uptime_s":#{n}}), qos: 1)
+      end
+
+      writes =
+        for _ <- 1..(last * 3) do
+          assert_receive {:put_reported, listener, %{"uptime_s" => n}}, 5_000
+          {listener, n}
+        end
+
+      for listener <- listeners do
+        assert for({^listener, n} <- writes, do: n) == Enum.to_list(1..last)
+      end
+
+      refute_receive {:put_reported, _, _}, 500
+      assert stored(ctx).reported == %{"uptime_s" => last}
+    end
+
+    test "by default each of them answers", ctx do
+      start_listener!(ctx)
+      start_listener!(ctx)
+      ShadowStore.put_desired(ThingShadow, ctx.vars, %{led: "on"})
+
+      start_device!(ctx, reject: ["led"], reported: %{"uptime_s" => 1})
+
+      assert_receive {:device, :delta, %{"led" => "on"}}, 5_000
+      assert_receive {:device, :delta, %{"led" => "on"}}, 5_000
+    end
+
     test "in one share group a report is handled once", ctx do
-      start_listener!(ctx)
-      start_listener!(ctx)
+      group = "shadow-" <> BrokerEnv.rand_hex(16)
+      start_listener!(ctx, share_group: group)
+      start_listener!(ctx, share_group: group)
       ShadowStore.put_desired(ThingShadow, ctx.vars, %{led: "on"})
 
       start_device!(ctx, reject: ["led"], reported: %{"uptime_s" => 1})
 
       assert_receive {:device, :delta, %{"led" => "on"}}, 5_000
       refute_receive {:device, :delta, _}, 1_000
-    end
-
-    test "without sharing each of them answers", ctx do
-      start_listener!(ctx, share_group: false)
-      start_listener!(ctx, share_group: false)
-      ShadowStore.put_desired(ThingShadow, ctx.vars, %{led: "on"})
-
-      start_device!(ctx, reject: ["led"], reported: %{"uptime_s" => 1})
-
-      assert_receive {:device, :delta, %{"led" => "on"}}, 5_000
-      assert_receive {:device, :delta, %{"led" => "on"}}, 5_000
     end
   end
 

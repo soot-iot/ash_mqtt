@@ -215,10 +215,12 @@ defmodule AshMqtt.Runtime.ListenerTest do
       {:ok, listener} = Listener.start_link(resources: [Thing], client: client)
       assert Listener.client(listener) == client
 
-      # a shared subscription, so that several listeners split the work
-      assert "$share/ash_mqtt/tenants/+/devices/+/actions/register" in TestTransport.subscriptions(
-               transport
-             )
+      # No shared subscription unless asked for: a broker that does not
+      # check who joins a group (Mosquitto) would let a device take the
+      # listener's requests.
+      subscriptions = TestTransport.subscriptions(transport)
+      assert "tenants/+/devices/+/actions/register" in subscriptions
+      refute Enum.any?(subscriptions, &String.starts_with?(&1, "$share/"))
 
       TestTransport.deliver(transport, request(:register, %{"label" => "via-listener"}))
 
@@ -237,9 +239,7 @@ defmodule AshMqtt.Runtime.ListenerTest do
 
       transport = :sys.get_state(Listener.client(listener)).transport
 
-      assert "$share/ash_mqtt/tenants/+/devices/+/cmd/reboot" in TestTransport.subscriptions(
-               transport
-             )
+      assert "tenants/+/devices/+/cmd/reboot" in TestTransport.subscriptions(transport)
     end
 
     test "share_group: names the group, false subscribes without sharing" do
@@ -288,9 +288,7 @@ defmodule AshMqtt.Runtime.ListenerTest do
 
       assert eventually(fn -> Client.connected?(Listener.client(listener)) end)
 
-      assert "$share/ash_mqtt/tenants/+/devices/+/actions/register" in TestTransport.subscriptions(
-               second
-             )
+      assert "tenants/+/devices/+/actions/register" in TestTransport.subscriptions(second)
 
       TestTransport.deliver(second, request(:register, %{"label" => "after-reconnect"}))
       reply = await_published(second)

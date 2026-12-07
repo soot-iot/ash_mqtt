@@ -63,22 +63,42 @@ defmodule AshMqtt.Runtime.ShadowListener do
     * `:client` — an already running `AshMqtt.Runtime.Client` to use.
       Without it the listener starts its own from `:transport`,
       `:transport_opts` and `:reconnect`.
-    * `:share_group` — shared-subscription group (default
-      `"ash_mqtt"`), or `false`; as for `AshMqtt.Runtime.Listener`.
+    * `:share_group` — an MQTT 5 shared-subscription group to
+      subscribe under. Default `false`; see "Ordering" before setting
+      it.
     * `:name` — GenServer name registration.
 
-  Messages are handled one at a time, in the order this listener
-  receives them. With several listeners in a share group the broker
-  decides which one gets a message, so two reports of one device can
-  be stored out of order unless the broker dispatches by publisher
-  (EMQX: `shared_subscription_strategy = hash_clientid`).
+  ## Ordering
+
+  A device sends its whole reported state each time and the documents
+  carry no version, so the order in which they arrive is the only
+  order there is. MQTT keeps the messages of one publisher on one
+  topic in order towards each subscriber, and a listener handles its
+  messages one at a time in the order it receives them. A listener
+  with an ordinary subscription (the default) therefore stores a
+  device's reports in the order the device sent them.
+
+  Several such listeners (one per backend node) each receive and store
+  every report, each in order. They may interleave, so the store can
+  briefly go back to an older report, but the last write of every
+  listener is the device's latest report and that is what the store
+  ends up with. The device gets one `delta` per listener; applying a
+  delta twice changes nothing. `put_reported/3` must be safe to call
+  concurrently for one device.
+
+  With a `:share_group` the broker hands each report to one listener of
+  the group, and two reports of one device can go to two listeners
+  that store them in either order: the older one can win. Only set it
+  when the broker dispatches by publisher (EMQX with
+  `shared_subscription_strategy = hash_clientid`), and mind what
+  `AshMqtt.Runtime.Listener` says about share groups on Mosquitto.
   """
 
   use GenServer
   require Logger
 
   alias AshMqtt.{BrokerConfig, Payload, Shadow, Topic}
-  alias AshMqtt.Runtime.{Client, Listener, Message}
+  alias AshMqtt.Runtime.{Client, Message}
   alias AshMqtt.Shadow.Info
 
   @doc "Start a shadow listener. See the module documentation for the options."
@@ -138,7 +158,7 @@ defmodule AshMqtt.Runtime.ShadowListener do
     store = Keyword.fetch!(opts, :store)
 
     share =
-      case Keyword.get(opts, :share_group, Listener.default_share_group()) do
+      case Keyword.get(opts, :share_group, false) do
         group when is_binary(group) -> group
         _ -> nil
       end

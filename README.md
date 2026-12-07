@@ -95,7 +95,7 @@ defmodule MyApp.Device.Shadow do
     qos 1
     retain true
     payload_format :json
-    acl :tenant_isolated
+    acl :device_owned
 
     desired_attributes [:led, :sample_rate, :firmware_version]
     reported_attributes [:led, :sample_rate, :firmware_version, :uptime_s]
@@ -222,7 +222,8 @@ and diffed.
 
 * **Mosquitto**: point `acl_file` at the file and run the listener with
   `allow_anonymous false`. An `acl_file` denies whatever it does not
-  allow.
+  allow, but it cannot refuse a subscription, shared ones included:
+  see "Serving actions" before giving a listener a `share_group:`.
 * **EMQX 5.x / 6.x**: the file is the content of the `file`
   authorization source. Mount it as `etc/acl.conf`, or push it:
   `mix ash_mqtt.push.emqx_acl` (`AshMqtt.BrokerConfig.EMQX.Api.push/2`)
@@ -260,13 +261,17 @@ children = [
 * `:create`, `:read` and generic actions are called directly. `:update`
   and `:destroy` first fetch the record by primary key, taken from the
   topic variables or the payload.
-* Listeners subscribe with MQTT 5 shared subscriptions
-  (`$share/<share_group>/<filter>`, group `"ash_mqtt"` unless
-  `share_group:` says otherwise), so with a listener on every backend
-  node each request still runs once. `share_group: false` subscribes
-  without sharing. On Mosquitto set `share_group:` to a string devices
-  do not know: Mosquitto lets any client join a group, and requests it
-  assigns to a client that may not read them are dropped.
+* Several listeners (one per backend node) each get every request
+  unless they are given the same `share_group:`. With one they
+  subscribe with MQTT 5 shared subscriptions
+  (`$share/<share_group>/<filter>`) and the broker hands each request
+  to one of them. There is no default group, because not every broker
+  guards it: EMQX refuses a device that tries to join, so any name
+  works there, but a Mosquitto `acl_file` cannot refuse a subscription.
+  On Mosquitto a device that knows the group name can join, is
+  delivered nothing, and the requests assigned to it are dropped. Use
+  a long random string from the backend's configuration as the group
+  name on Mosquitto, or run a single listener.
 * With `reply: true` the result goes to the request's response topic
   (which must be `<request topic>/reply/<id>`) as
   `{"ok": true, "result": ...}` or
@@ -327,18 +332,26 @@ children = [
 * A non-empty `reported_attributes` restricts what is stored from a
   report, a non-empty `desired_attributes` what is sent on `desired`
   and `delta`; `publish_desired/5` refuses other keys.
-* The listener takes `client:`, `share_group:` and `reconnect:` like
-  the action listener and shares its subscriptions the same way.
+* The listener takes `client:` and `reconnect:` like the action
+  listener. It does not share its subscriptions: a device sends its
+  whole reported state without a version, so the order of arrival is
+  the only order, and an unshared subscription keeps it. Several shadow
+  listeners each store every report (the last one stored is the
+  device's latest) and each send the delta. `share_group:` is there
+  for brokers that dispatch a group's messages by publisher (EMQX
+  `shared_subscription_strategy = hash_clientid`); with any other
+  dispatch an older report can overwrite a newer one.
 
 This is the protocol `SootDeviceProtocol.Shadow.Sync` speaks on the
 device. In a Soot application the state is `SootCore.DeviceShadow`;
 the store module that maps topic variables to that resource belongs
 to the application (or to `soot`), not to this library.
 
-The section's `acl` covers all four topics. Under the default
-`:tenant_isolated` every client of a tenant can read the desired and
-write the reported state of all the tenant's devices; use
-`acl :device_owned` for per-device shadows.
+The section's `acl` covers all four topics. The default,
+`:device_owned`, lets a device reach only its own shadow and needs a
+`:device_id` placeholder in `base`. Under `acl :tenant_isolated` every
+client of a tenant can read the desired and write the reported state
+of all the tenant's shadows.
 
 ### Using declarations from a client
 
@@ -434,6 +447,9 @@ a supervisor to restart.
 `:emqtt` is an `optional: true` dependency — operators who only use
 the DSL + broker-config generators don't pull it (and its
 `:quicer` C-NIF) into their build.
+Without it `ash_mqtt` compiles without warnings and
+`AshMqtt.Runtime.Transport.EMQTT` raises an error that names the
+missing dependency when it is used.
 
 Building `:emqtt` compiles the `:quicer` NIF (msquic) from source,
 which needs `cmake` and a C toolchain. With emqtt 1.16.2 / quicer
@@ -500,7 +516,8 @@ suite pushes the rules itself.
   `AshMqtt.Runtime.Listener` and calls them from device clients.
   It also covers commands (a simulated device answers the backend's
   `send_command`; other devices can neither receive its commands nor
-  answer for it) and several listeners in a share group.
+  answer for it), several listeners with and without a share group, and
+  a device trying to join one.
 * `shadow_integration_test.exs` runs `AshMqtt.Runtime.ShadowListener`
   against a simulated device that follows the device-side shadow
   protocol: desired to reported, deltas, `get`, and the rules that keep

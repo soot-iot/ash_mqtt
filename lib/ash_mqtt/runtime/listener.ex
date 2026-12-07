@@ -27,9 +27,10 @@ defmodule AshMqtt.Runtime.Listener do
     * `:tenant` — `(AshMqtt.Actor.t(), AshMqtt.Runtime.Message.t() -> term())`,
       the Ash tenant. By default the `:tenant_id` placeholder for a
       resource with multitenancy, `nil` otherwise.
-    * `:share_group` — name of the MQTT 5 shared-subscription group
-      the listener subscribes under (default `"ash_mqtt"`), or `false`
-      for ordinary subscriptions. See "Several listeners" below.
+    * `:share_group` — name of an MQTT 5 shared-subscription group to
+      subscribe under, so that several listeners split the requests
+      between them. Default `false`: ordinary subscriptions. See
+      "Several listeners" below before setting it.
     * `:name` — GenServer name registration.
 
   ## How a message becomes an action call
@@ -81,21 +82,35 @@ defmodule AshMqtt.Runtime.Listener do
 
   ## Several listeners
 
-  The listener subscribes with MQTT 5 shared subscriptions:
-  `$share/<share_group>/<action topic filter>`. Of all listeners that
-  use the same group on a broker (one per backend node, typically) the
-  broker picks one for each request, so an action runs once however
-  many nodes are up. Listeners with different groups each get every
-  request; so does every listener started with `share_group: false`.
+  By default a listener subscribes to the plain action topic filters.
+  Every listener on a broker then gets every request, so with a
+  listener on each of several backend nodes an action runs once per
+  node.
+
+  To run each request once, give all of them the same `:share_group`.
+  They then subscribe with MQTT 5 shared subscriptions,
+  `$share/<share_group>/<action topic filter>`, and the broker picks
+  one member of the group for each request. Listeners with different
+  groups each get every request.
 
   The broker has to support shared subscriptions (EMQX and Mosquitto 2
   do) and has to allow the listener's user the `$share/...`
   subscription; the `:backend_users` rules of both ACL renderers do.
 
-  On Mosquitto, use a group name devices do not know: it lets any
-  client join a group, and although such a client receives nothing,
-  the requests assigned to it are lost. See
-  `AshMqtt.BrokerConfig.Mosquitto`.
+  Sharing is off by default because a share group is only as safe as
+  the broker's check on who may join it:
+
+    * **EMQX** authorizes a shared subscription against the generated
+      rules when the client subscribes and refuses a device. Any group
+      name will do.
+    * **Mosquitto** (up to 2.1 with an `acl_file`) does not check
+      subscriptions at all, only deliveries. Any authenticated client
+      can join a group whose name it knows; it receives nothing, but
+      the requests the broker assigns to it are not given to another
+      member, so they go unanswered. On Mosquitto the group name is
+      therefore a secret: use a long random string from the backend's
+      configuration (the same on every node), never a name a device
+      could guess, or leave sharing off and run one listener.
 
   ## Connection loss
 
@@ -139,19 +154,13 @@ defmodule AshMqtt.Runtime.Listener do
     end
   end
 
-  @default_share_group "ash_mqtt"
-
-  @doc "The shared-subscription group listeners use unless told otherwise."
-  @spec default_share_group() :: String.t()
-  def default_share_group, do: @default_share_group
-
   @impl true
   def init(opts) do
     resources = Keyword.fetch!(opts, :resources)
     handle_opts = Keyword.take(opts, [:actor, :tenant])
 
     share =
-      case Keyword.get(opts, :share_group, @default_share_group) do
+      case Keyword.get(opts, :share_group, false) do
         false -> nil
         nil -> nil
         group when is_binary(group) -> group

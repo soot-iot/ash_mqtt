@@ -53,9 +53,10 @@ defmodule AshMqtt.BrokerConfig.EMQX do
   authenticator, or name its username(s) in `:backend_users` to get an
   `{allow, {username, "<name>"}, all, ["#"]}.` rule for each. EMQX
   authorizes a shared subscription (`$share/<group>/<filter>`, which
-  `AshMqtt.Runtime.Listener` uses) by its `<filter>`, so that rule
-  covers it, and a device cannot join the listeners' group because the
-  rules give it no subscription to the action topics.
+  `AshMqtt.Runtime.Listener` uses when given a `:share_group`) by its
+  `<filter>`, so that rule covers it, and a device cannot join the
+  listeners' group because the rules give it no subscription to the
+  action topics.
   """
 
   alias AshMqtt.BrokerConfig

@@ -161,7 +161,7 @@ defmodule AshMqtt.Runtime.ShadowListenerTest do
   end
 
   describe "a running shadow listener" do
-    test "subscribes to reported and get under the share group and publishes the delta", ctx do
+    test "subscribes to reported and get, unshared, and publishes the delta", ctx do
       {:ok, listener} =
         ShadowListener.start_link(
           resources: [ThingShadow],
@@ -172,10 +172,12 @@ defmodule AshMqtt.Runtime.ShadowListenerTest do
 
       transport = :sys.get_state(ShadowListener.client(listener)).transport
 
+      # Not shared: every listener gets a device's reports in the order
+      # the device sent them.
       assert TestTransport.subscriptions(transport) ==
                MapSet.new([
-                 "$share/ash_mqtt/tenants/+/devices/+/shadow/reported",
-                 "$share/ash_mqtt/tenants/+/devices/+/shadow/get"
+                 "tenants/+/devices/+/shadow/reported",
+                 "tenants/+/devices/+/shadow/get"
                ])
 
       ShadowStore.put_desired(ThingShadow, ctx.vars, %{led: "on"})
@@ -187,7 +189,31 @@ defmodule AshMqtt.Runtime.ShadowListenerTest do
       assert {delta.qos, delta.retain} == {1, false}
     end
 
-    test "share_group: false subscribes without sharing; a given client is used and watched" do
+    test "stores a device's reports in the order they arrive", ctx do
+      {:ok, listener} =
+        ShadowListener.start_link(
+          resources: [ThingShadow],
+          store: ShadowStore,
+          transport: TestTransport,
+          transport_opts: []
+        )
+
+      transport = :sys.get_state(ShadowListener.client(listener)).transport
+
+      for n <- 1..200 do
+        TestTransport.deliver(
+          transport,
+          Message.new(ctx.base <> "/reported", ~s({"uptime_s":#{n}}))
+        )
+      end
+
+      # both processes have worked through their mailboxes
+      _ = :sys.get_state(ShadowListener.client(listener))
+      _ = :sys.get_state(listener)
+      assert {:ok, %{reported: %{"uptime_s" => 200}}} = ShadowStore.fetch(ThingShadow, ctx.vars)
+    end
+
+    test "share_group: names a group; a given client is used and watched" do
       Process.flag(:trap_exit, true)
       {:ok, client} = Client.start_link(transport: TestTransport, transport_opts: [])
 
@@ -196,11 +222,14 @@ defmodule AshMqtt.Runtime.ShadowListenerTest do
           resources: [ThingShadow],
           store: ShadowStore,
           client: client,
-          share_group: false
+          share_group: "shadows"
         )
 
       transport = :sys.get_state(client).transport
-      assert "tenants/+/devices/+/shadow/reported" in TestTransport.subscriptions(transport)
+
+      assert "$share/shadows/tenants/+/devices/+/shadow/reported" in TestTransport.subscriptions(
+               transport
+             )
 
       ref = Process.monitor(listener)
       Process.exit(client, :kill)

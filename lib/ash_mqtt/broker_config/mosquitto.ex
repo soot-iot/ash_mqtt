@@ -32,17 +32,23 @@ defmodule AshMqtt.BrokerConfig.Mosquitto do
   the client subscribes: a SUBSCRIBE to a topic the client may not read
   is acknowledged and then never receives anything.
 
-  For the same reason Mosquitto lets any client join a shared
-  subscription group (`$share/<group>/<filter>`): the client receives
-  nothing it may not read, but the messages the broker assigns to it
-  are not given to another member of the group. A device that
-  subscribes under the group of the backend's
-  `AshMqtt.Runtime.Listener`s can therefore make action requests go
-  unanswered. On Mosquitto give the listeners a `:share_group` that
-  devices do not know (a random string from the backend's
-  configuration), or run a single listener with `share_group: false`.
-  EMQX checks a shared subscription against the rules when the client
-  subscribes and refuses it.
+  ## Shared subscriptions
+
+  For the same reason an `acl_file` cannot keep a client out of a
+  shared subscription group (`$share/<group>/<filter>`). Mosquitto's
+  ACL file has no rule for subscribing (up to 2.1 every SUBSCRIBE
+  passes it, `deny` lines included), so any authenticated client can
+  join a group whose name it knows. It receives nothing it may not
+  read, but the messages the broker assigns to it are not given to
+  another member of the group.
+
+  `AshMqtt.Runtime.Listener` and `AshMqtt.Runtime.ShadowListener`
+  therefore do not use shared subscriptions unless given a
+  `:share_group`. On Mosquitto, only give them one that devices cannot
+  know or guess: a long random string from the backend's configuration.
+  With a guessable name any device can make action requests go
+  unanswered. EMQX checks a shared subscription against the rules when
+  the client subscribes and refuses it.
 
   ## Backend access
 

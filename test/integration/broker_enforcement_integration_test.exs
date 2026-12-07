@@ -419,8 +419,9 @@ defmodule AshMqtt.BrokerEnforcementIntegrationTest do
     end
 
     test "listeners in one share group run each request once between them", ctx do
-      start_node!(ctx, :node_a, [])
-      start_node!(ctx, :node_b, [])
+      group = "backend-" <> BrokerEnv.rand_hex(16)
+      start_node!(ctx, :node_a, share_group: group)
+      start_node!(ctx, :node_b, share_group: group)
 
       labels = register_many(ctx, 20)
 
@@ -432,9 +433,9 @@ defmodule AshMqtt.BrokerEnforcementIntegrationTest do
       assert labels |> records_per_label() |> Map.values() |> Enum.uniq() == [1]
     end
 
-    test "without sharing every listener runs every request", ctx do
-      start_node!(ctx, :node_a, share_group: false)
-      start_node!(ctx, :node_b, share_group: false)
+    test "by default listeners do not share: each runs every request", ctx do
+      start_node!(ctx, :node_a, [])
+      start_node!(ctx, :node_b, [])
 
       labels = register_many(ctx, 5)
 
@@ -450,27 +451,61 @@ defmodule AshMqtt.BrokerEnforcementIntegrationTest do
       assert runs() == %{node_a: 5, node_b: 5}
     end
 
-    # EMQX authorizes a shared subscription like a plain one, when the
-    # client subscribes. Mosquitto accepts any subscription and checks
-    # the ACL on delivery: a device that joins the group gets nothing,
-    # but the requests the broker assigns to it are lost. That is why
-    # the Mosquitto documentation asks for a group name devices do not
-    # know.
-    test "a device that joins the listeners' share group gets no requests", ctx do
-      start_node!(ctx, :node_a, [])
-      device = connect!(ctx, "acme", ctx.d1)
-      thief = connect!(ctx, "acme", ctx.d2)
+    # Mosquitto's acl_file does not check subscriptions, only
+    # deliveries: a device can join any share group whose name it
+    # knows, gets nothing, and the requests the broker assigns to it
+    # are lost. A listener therefore shares nothing unless told to, and
+    # then there is no group for a device to join.
+    defp join_groups!(thief, ctx, groups) do
       test = self()
 
-      for filter <- [
+      for group <- groups,
+          filter <- [
             "tenants/+/devices/+/actions/register",
-            "tenants/acme/devices/#{ctx.d1}/actions/register"
+            "tenants/acme/devices/#{ctx.d1}/actions/register",
+            "#"
           ] do
         _ =
           Client.dispatch(thief, filter, fn msg -> send(test, {:stolen, msg.topic}) end,
-            share: Listener.default_share_group()
+            share: group
           )
       end
+    end
+
+    test "with the default options a device cannot take a listener's requests", ctx do
+      start_node!(ctx, :node_a, [])
+      thief = connect!(ctx, "acme", ctx.d2)
+      join_groups!(thief, ctx, ["ash_mqtt", "backend", "listeners", "default"])
+
+      labels = register_many(ctx, 12)
+
+      assert runs() == %{node_a: 12}
+      assert labels |> records_per_label() |> Map.values() |> Enum.uniq() == [1]
+      refute_received {:stolen, _}
+    end
+
+    test "a share group devices cannot guess is not disturbed", ctx do
+      group = "backend-" <> BrokerEnv.rand_hex(16)
+      start_node!(ctx, :node_a, share_group: group)
+      start_node!(ctx, :node_b, share_group: group)
+      thief = connect!(ctx, "acme", ctx.d2)
+      join_groups!(thief, ctx, ["ash_mqtt", "backend"])
+
+      labels = register_many(ctx, 10)
+      assert labels |> records_per_label() |> Map.values() |> Enum.uniq() == [1]
+      refute_received {:stolen, _}
+    end
+
+    # The reason for the default. EMQX authorizes a shared subscription
+    # like a plain one, when the client subscribes, so even a known
+    # group is safe there. On Mosquitto the device gets nothing either,
+    # but requests can be lost, which is why a group name has to be a
+    # secret on that broker.
+    test "a device that joins a group it knows is delivered nothing", ctx do
+      start_node!(ctx, :node_a, share_group: "known-group")
+      device = connect!(ctx, "acme", ctx.d1)
+      thief = connect!(ctx, "acme", ctx.d2)
+      join_groups!(thief, ctx, ["known-group"])
 
       vars = %{tenant_id: "acme", device_id: ctx.d1}
 
@@ -480,28 +515,10 @@ defmodule AshMqtt.BrokerEnforcementIntegrationTest do
         end
 
       served = Enum.count(results, &match?({:ok, _}, &1))
-      assert runs() == %{node_a: served}
+      assert Map.get(runs(), :node_a, 0) == served
       refute_received {:stolen, _}
 
-      case ctx.endpoint.broker do
-        :emqx -> assert served == 6
-        :mosquitto -> assert served in 1..6
-      end
-    end
-
-    test "on Mosquitto a share group devices do not know is not disturbed", ctx do
-      group = "backend-" <> BrokerEnv.rand_hex(16)
-      start_node!(ctx, :node_a, share_group: group)
-      start_node!(ctx, :node_b, share_group: group)
-      thief = connect!(ctx, "acme", ctx.d2)
-
-      _ =
-        Client.dispatch(thief, "tenants/+/devices/+/actions/register", fn _ -> :ok end,
-          share: Listener.default_share_group()
-        )
-
-      labels = register_many(ctx, 10)
-      assert labels |> records_per_label() |> Map.values() |> Enum.uniq() == [1]
+      if ctx.endpoint.broker == :emqx, do: assert(served == 6)
     end
 
     test "a listener serves again after its connection was dropped", ctx do
