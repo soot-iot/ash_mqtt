@@ -132,8 +132,8 @@ actions and consumes device traffic needs access across tenants: name
 its username with `backend_users:` / `--backend-user`, or make it a
 superuser in the broker.
 
-`Fixture → rules` for one topic of each kind (`mosquitto.acl` /
-`emqx_acl.conf`):
+What that looks like in the two files (`mosquitto.acl` on the left,
+`emqx_acl.conf` on the right):
 
 ```
 pattern read tenants/%u/devices/+/cmd                 {allow, all, subscribe, ["tenants/${username}/devices/+/cmd"]}.
