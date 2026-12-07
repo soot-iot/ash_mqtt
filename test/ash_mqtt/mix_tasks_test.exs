@@ -6,7 +6,13 @@ defmodule AshMqtt.MixTasksTest do
   setup do
     File.rm_rf!(@tmp)
     File.mkdir_p!(@tmp)
-    on_exit(fn -> File.rm_rf!(@tmp) end)
+    Mix.shell(Mix.Shell.Process)
+
+    on_exit(fn ->
+      Mix.shell(Mix.Shell.IO)
+      File.rm_rf!(@tmp)
+    end)
+
     :ok
   end
 
@@ -26,6 +32,15 @@ defmodule AshMqtt.MixTasksTest do
       body = File.read!(out)
       assert body =~ "pattern read tenants/%u/devices/%c/cmd"
       assert body =~ "pattern read tenants/%u/devices/%c/shadow/desired"
+    end
+
+    test "defaults --out to <broker_config_dir>/mosquitto.acl" do
+      Application.put_env(:ash_mqtt, :broker_config_dir, @tmp)
+      on_exit(fn -> Application.delete_env(:ash_mqtt, :broker_config_dir) end)
+
+      Mix.Tasks.AshMqtt.Gen.MosquittoAcl.run(["--resource", "AshMqtt.Test.Fixtures.Device"])
+
+      assert File.read!(Path.join(@tmp, "mosquitto.acl")) =~ "pattern read"
     end
 
     test "errors out without --resource" do
@@ -51,6 +66,15 @@ defmodule AshMqtt.MixTasksTest do
       assert {:ok, %{"acl" => acl, "rules" => rules}} = Jason.decode(File.read!(out))
       assert is_list(acl) and acl != []
       assert is_list(rules)
+    end
+
+    test "defaults --out to <broker_config_dir>/emqx.json" do
+      Application.put_env(:ash_mqtt, :broker_config_dir, @tmp)
+      on_exit(fn -> Application.delete_env(:ash_mqtt, :broker_config_dir) end)
+
+      Mix.Tasks.AshMqtt.Gen.EmqxConfig.run(["--resource", "AshMqtt.Test.Fixtures.Device"])
+
+      assert {:ok, %{"acl" => _}} = Jason.decode(File.read!(Path.join(@tmp, "emqx.json")))
     end
   end
 end
