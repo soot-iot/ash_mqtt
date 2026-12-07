@@ -58,14 +58,43 @@ defmodule AshMqtt.BrokerConfig.MosquittoTest do
         end
 
         mqtt do
-          acl(:public_subscribe)
-          topic("broadcast/:topic", as: :broadcast, direction: :outbound)
+          acl :public_subscribe
+          topic "tenants/:tenant_id/broadcast/:topic", as: :broadcast, direction: :outbound
         end
       end
 
       out = Mosquitto.render([PublicResource])
-      assert out =~ "topic read broadcast/+"
-      assert out =~ "pattern write broadcast/+"
+      # `pattern`, not `topic`: a bare `topic` line only covers anonymous clients.
+      assert out =~ "pattern read tenants/+/broadcast/+\n"
+      assert out =~ "pattern write tenants/%u/broadcast/+\n"
+      refute out =~ ~r/^topic /m
+    end
+
+    test "honours :public_publish ACL with two-line emission" do
+      defmodule PublicPublishResource do
+        use Ash.Resource,
+          domain: AshMqtt.Test.Fixtures.Domain,
+          data_layer: Ash.DataLayer.Ets,
+          extensions: [AshMqtt.Resource]
+
+        attributes do
+          uuid_primary_key :id
+        end
+
+        actions do
+          defaults [:read, :destroy, :create]
+        end
+
+        mqtt do
+          acl :public_publish
+          topic "tenants/:tenant_id/inbox", as: :inbox, direction: :inbound
+        end
+      end
+
+      out = Mosquitto.render([PublicPublishResource])
+      assert out =~ "pattern write tenants/+/inbox\n"
+      assert out =~ "pattern read tenants/%u/inbox\n"
+      refute out =~ ~r/^topic /m
     end
   end
 end

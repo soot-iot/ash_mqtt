@@ -22,10 +22,11 @@ defmodule AshMqtt.BrokerConfig.Mosquitto do
     * `:device_owned` — like `:tenant_isolated` but stricter: read+write
       both go through `%c`-bound topics; this enforces per-device
       isolation in addition to per-tenant.
-    * `:public_subscribe` — every authenticated user may subscribe; only
-      the matching tenant may publish.
-    * `:public_publish` — every authenticated user may publish; the
-      tenant scope still gates subscribe.
+    * `:public_subscribe` — every client may subscribe (a `pattern read`
+      line with the placeholders widened to `+`); only the matching
+      tenant may publish.
+    * `:public_publish` — every client may publish; the tenant scope
+      still gates subscribe.
 
   The `direction:` declared on a topic (or action) constrains read vs.
   write:
@@ -105,19 +106,19 @@ defmodule AshMqtt.BrokerConfig.Mosquitto do
     filter = AshMqtt.Topic.render(topic.pattern, :mosquitto)
     acl = Info.effective_acl(resource, topic)
     mode = direction_to_mode(topic.direction)
-    emit_acl_lines(filter, acl, mode, topic)
+    emit_acl_lines(filter, acl, mode)
   end
 
   defp action_lines(resource, %Action{topic: pattern, reply: reply?}) do
     filter = AshMqtt.Topic.render(pattern, :mosquitto)
     acl = Info.mqtt_acl!(resource)
 
-    base = emit_acl_lines(filter, acl, :readwrite, %{direction: :bidirectional})
+    base = emit_acl_lines(filter, acl, :readwrite)
 
     if reply? do
       base <>
         "\n" <>
-        emit_acl_lines(filter <> "/reply/+", acl, :readwrite, %{direction: :bidirectional})
+        emit_acl_lines(filter <> "/reply/+", acl, :readwrite)
     else
       base
     end
@@ -129,11 +130,11 @@ defmodule AshMqtt.BrokerConfig.Mosquitto do
   defp direction_to_mode(:bidirectional), do: :readwrite
   defp direction_to_mode(nil), do: :readwrite
 
-  defp emit_acl_lines(filter, :tenant_isolated, mode, _ctx) do
+  defp emit_acl_lines(filter, :tenant_isolated, mode) do
     "pattern #{mode_keyword(mode)} #{filter}"
   end
 
-  defp emit_acl_lines(filter, :device_owned, mode, _ctx) do
+  defp emit_acl_lines(filter, :device_owned, mode) do
     # Mosquitto's `pattern` form already substitutes %c; under
     # device_owned we use the same template but additionally hint with a
     # comment so operators reading the file see the intent.
@@ -141,15 +142,21 @@ defmodule AshMqtt.BrokerConfig.Mosquitto do
       "pattern #{mode_keyword(mode)} #{filter}"
   end
 
-  defp emit_acl_lines(filter, :public_subscribe, _mode, _ctx) do
-    # Anyone can read; only the tenant may publish.
-    "topic read #{filter}\n" <>
+  # The public side uses a `pattern` line with every placeholder
+  # widened to `+`. A bare `topic` line outside a `user` block would
+  # only apply to anonymous clients, not to every authenticated one.
+  defp emit_acl_lines(filter, :public_subscribe, _mode) do
+    "pattern read #{public_filter(filter)}\n" <>
       "pattern write #{filter}"
   end
 
-  defp emit_acl_lines(filter, :public_publish, _mode, _ctx) do
-    "topic write #{filter}\n" <>
+  defp emit_acl_lines(filter, :public_publish, _mode) do
+    "pattern write #{public_filter(filter)}\n" <>
       "pattern read #{filter}"
+  end
+
+  defp public_filter(filter) do
+    filter |> String.replace("%u", "+") |> String.replace("%c", "+")
   end
 
   defp mode_keyword(:read), do: "read"
