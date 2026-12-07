@@ -77,6 +77,19 @@ defmodule AshMqtt.Runtime.ClientTest do
     end
   end
 
+  describe "invoke/3 response topic" do
+    test "defaults to <request topic>/reply/<correlation hex>" do
+      {:ok, client} = Client.start_link(transport: TestTransport, transport_opts: [])
+      transport = :sys.get_state(client).transport
+
+      assert {:error, :timeout} = Client.invoke(client, "topic/cmd/read_config", timeout: 20)
+
+      [request] = TestTransport.published(transport)
+      hex = Base.encode16(request.correlation_data, case: :lower)
+      assert request.response_topic == "topic/cmd/read_config/reply/" <> hex
+    end
+  end
+
   describe "invoke/3 timeout" do
     test "returns {:error, :timeout} when no reply arrives" do
       {client, _transport} = start_client!()
