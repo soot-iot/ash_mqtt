@@ -8,6 +8,10 @@ defmodule AshMqtt.Payload do
   | `:cbor`      | anything `CBOR` encodes                        | `application/cbor`                 | `{:cbor, "~> 1.0"}`      |
   | `:arrow_ipc` | `%{schema: schema, batches: [batch]}` (Arrow IPC stream) | `application/vnd.apache.arrow.stream` | `{:arrow, github: "lawik/arrow"}` |
   | `:opaque`    | a binary, passed through untouched             | none                               | —                        |
+  | `:empty`     | `nil`; the body is zero bytes                  | none                               | —                        |
+
+  `:empty` is for commands that carry no payload; `topic` and `action`
+  declarations do not take it.
 
   `:cbor` and `:arrow_ipc` use optional dependencies; without the
   library in the host application both functions return
@@ -16,9 +20,9 @@ defmodule AshMqtt.Payload do
 
   @compile {:no_warn_undefined, [CBOR, Arrow.Ipc.Stream]}
 
-  @type format :: :json | :cbor | :arrow_ipc | :opaque
+  @type format :: :json | :cbor | :arrow_ipc | :opaque | :empty
 
-  @formats [:json, :cbor, :arrow_ipc, :opaque]
+  @formats [:json, :cbor, :arrow_ipc, :opaque, :empty]
 
   @doc "The supported formats."
   @spec formats() :: [format(), ...]
@@ -30,6 +34,7 @@ defmodule AshMqtt.Payload do
   def content_type(:cbor), do: "application/cbor"
   def content_type(:arrow_ipc), do: "application/vnd.apache.arrow.stream"
   def content_type(:opaque), do: nil
+  def content_type(:empty), do: nil
 
   @doc "Encode a term to a message body."
   @spec encode(format(), term()) :: {:ok, binary()} | {:error, term()}
@@ -63,6 +68,9 @@ defmodule AshMqtt.Payload do
   def encode(:opaque, body) when is_binary(body), do: {:ok, body}
   def encode(:opaque, _other), do: {:error, {:invalid_payload, "expected a binary"}}
 
+  def encode(:empty, empty) when empty in [nil, ""], do: {:ok, ""}
+  def encode(:empty, _other), do: {:error, {:invalid_payload, "expected no payload (nil)"}}
+
   @doc "Decode a message body."
   @spec decode(format(), binary()) :: {:ok, term()} | {:error, term()}
   def decode(:json, body) when is_binary(body) do
@@ -94,6 +102,11 @@ defmodule AshMqtt.Payload do
   end
 
   def decode(:opaque, body) when is_binary(body), do: {:ok, body}
+
+  def decode(:empty, ""), do: {:ok, nil}
+
+  def decode(:empty, body) when is_binary(body),
+    do: {:error, {:invalid_payload, "expected an empty body"}}
 
   defp ensure(module, app) do
     if Code.ensure_loaded?(module), do: :ok, else: {:error, {:missing_dependency, app}}

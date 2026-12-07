@@ -1,13 +1,14 @@
 # `ash_mqtt`
 
-MQTT for Ash resources: declare topics and MQTT-invocable actions on a
-resource, generate broker authorization rules from the declarations,
-and serve the actions at runtime.
+MQTT for Ash resources: declare topics, MQTT-invocable actions and
+device commands on a resource, generate broker authorization rules from
+the declarations, serve the actions and send the commands at runtime.
 
 * **`AshMqtt.Resource`** adds an `mqtt do … end` section to a resource:
-  topic patterns with QoS, retain, payload format and ACL policy, and
-  Ash actions exposed at MQTT topics (optionally request/response over
-  MQTT 5 response topics and correlation data).
+  topic patterns with QoS, retain, payload format and ACL policy, Ash
+  actions exposed at MQTT topics, and commands the backend sends to
+  devices (both optionally request/response over MQTT 5 response topics
+  and correlation data).
 * **`AshMqtt.Shadow`** adds an `mqtt_shadow do … end` section that
   expands a base pattern into the four conventional shadow topics
   (`desired`, `reported`, `delta`, `get`).
@@ -17,7 +18,7 @@ and serve the actions at runtime.
   `AshMqtt.BrokerConfig.EMQX.Api` loads the latter into a running EMQX.
 * **`AshMqtt.Runtime.Listener`** subscribes to the declared action
   topics and runs the Ash actions; **`AshMqtt.Runtime`** publishes,
-  subscribes and calls actions by declaration;
+  subscribes, calls actions and sends commands by declaration;
   **`AshMqtt.Runtime.Client`** is the MQTT 5 client underneath.
 
 ## Installation
@@ -52,8 +53,8 @@ defmodule MyApp.Device do
     payload_format :json
     acl :tenant_isolated
 
-    topic "tenants/:tenant_id/devices/:device_id/cmd",
-      as: :cmd_in,
+    topic "tenants/:tenant_id/devices/:device_id/notices",
+      as: :notices,
       direction: :inbound
 
     topic "tenants/:tenant_id/devices/:device_id/up",
@@ -61,10 +62,21 @@ defmodule MyApp.Device do
       direction: :outbound,
       qos: 0
 
-    action :reboot,
-      topic: "tenants/:tenant_id/devices/:device_id/cmd/reboot"
+    # Ash actions of this resource, served by the backend.
+    action :check_in,
+      topic: "tenants/:tenant_id/devices/:device_id/actions/check_in"
 
-    action :read_config,
+    action :register,
+      topic: "tenants/:tenant_id/devices/:device_id/actions/register",
+      reply: true,
+      timeout: 5_000
+
+    # Commands, handled by the device.
+    command :reboot,
+      topic: "tenants/:tenant_id/devices/:device_id/cmd/reboot",
+      payload_format: :empty
+
+    command :read_config,
       topic: "tenants/:tenant_id/devices/:device_id/cmd/read_config",
       reply: true,
       timeout: 5_000
@@ -91,6 +103,40 @@ end
 An `action` names an Ash action of the resource; a declaration that
 does not is a compile error. So are a `:tenant_isolated` pattern without
 `:tenant_id` and a `:device_owned` pattern without `:device_id`.
+
+### Actions and commands
+
+Both are requests with an optional reply; they differ in who handles
+them.
+
+|                      | `action`                          | `command`                             |
+|----------------------|-----------------------------------|---------------------------------------|
+| handled by           | the backend, as an Ash action     | the device                            |
+| request published by | the device                        | the backend                           |
+| request topic        | `topic`                           | `topic`                               |
+| reply topic          | `<topic>/reply/<id>`              | `<topic>/reply/<id>`                  |
+| sent with            | `AshMqtt.Runtime.call/6`          | `AshMqtt.Runtime.send_command/6`      |
+| served by            | `AshMqtt.Runtime.Listener`        | the device's MQTT code                |
+| payload formats      | `:json`, `:cbor`                  | any, plus `:empty`; `reply_format:`   |
+| ACL                  | section default                   | `:device_owned` unless set            |
+
+In both cases the requester picks `<id>` (32 hex characters from
+`AshMqtt.Runtime`), sends `<topic>/reply/<id>` as the MQTT 5 response
+topic together with correlation data, and the other side publishes its
+answer there with the same correlation data.
+
+A `command` name does not refer to anything on the resource. What the
+reply of a command contains, including how a device reports a failure,
+is between the backend and the device; `ash_mqtt` decodes it with
+`reply_format` (default: the command's `payload_format`, or `:opaque`
+for an `:empty` command).
+
+`AshMqtt.BrokerConfig.command_descriptors/1` returns a resource's
+commands with all defaults resolved, as maps with the keys `:name`,
+`:topic`, `:reply`, `:reply_topic` (`"<topic>/reply/+"` or `nil`),
+`:timeout`, `:payload_format`, `:reply_format`, `:qos` and `:acl`. It is
+the interface for code that describes the commands to devices (a
+contract bundle, a device code generator).
 
 ## Identity and ACL policies
 
@@ -124,6 +170,13 @@ For an `action`, devices may publish on the action topic and, with
 `:tenant_isolated` or `:device_owned` (`acl:` on the action, else the
 section default).
 
+A `command` is the reverse: devices may subscribe to the command topic
+and, with `reply: true`, publish on `<topic>/reply/+`. Commands are
+`:device_owned` whatever the section default is, so a device receives
+only its own commands and can answer only for itself;
+`acl: :tenant_isolated` on a command opens it to the whole tenant.
+Publishing commands and reading replies is left to the backend users.
+
 The rules compare topics against the username and client id; making
 sure a client cannot pick someone else's is the job of the broker's
 authentication (for example mutual TLS with the certificate identity
@@ -136,7 +189,7 @@ What that looks like in the two files (`mosquitto.acl` on the left,
 `emqx_acl.conf` on the right):
 
 ```
-pattern read tenants/%u/devices/+/cmd                 {allow, all, subscribe, ["tenants/${username}/devices/+/cmd"]}.
+pattern read tenants/%u/devices/+/notices             {allow, all, subscribe, ["tenants/${username}/devices/+/notices"]}.
 pattern write tenants/%u/devices/%c/telemetry         {allow, all, publish, ["tenants/${username}/devices/${clientid}/telemetry"]}.
 pattern read tenants/+/announcements                  {allow, all, subscribe, ["tenants/+/announcements"]}.
 user backend / topic readwrite #                      {allow, {username, "backend"}, all, ["#"]}.
@@ -224,13 +277,35 @@ vars = %{tenant_id: "acme", device_id: "d1"}
 :ok = AshMqtt.Runtime.publish(client, MyApp.Device, :events_out, vars, %{"temp" => 21.5})
 
 :ok =
-  AshMqtt.Runtime.subscribe(client, MyApp.Device, :cmd_in,
+  AshMqtt.Runtime.subscribe(client, MyApp.Device, :notices,
     fn payload, vars, _message -> handle(payload, vars) end, vars: vars)
 
 # Declared action, served by a Listener elsewhere. Waits for the reply
 # (up to the declared timeout) when the action is `reply: true`.
-{:ok, config} = AshMqtt.Runtime.call(client, MyApp.Device, :read_config, vars)
+{:ok, record} = AshMqtt.Runtime.call(client, MyApp.Device, :register, vars, %{"label" => "kitchen"})
 ```
+
+### Sending commands to devices
+
+From a backend client (one of the `backend_users`):
+
+```elixir
+vars = %{tenant_id: "acme", device_id: "d1"}
+
+# No reply declared: :ok once the broker has the message.
+:ok = AshMqtt.Runtime.send_command(backend, MyApp.Device, :reboot, vars)
+
+# reply: true: waits for the device, up to the declared timeout.
+case AshMqtt.Runtime.send_command(backend, MyApp.Device, :read_config, vars, %{"section" => "net"}) do
+  {:ok, reply} -> reply                  # decoded with the command's reply_format
+  {:error, :timeout} -> :device_silent   # offline, not handling the command, or too slow
+end
+```
+
+The device subscribes to its command topic and publishes its answer to
+the response topic of the request, with the request's correlation
+data. `ash_mqtt` has no device-side command dispatcher;
+`soot_device_protocol` is one.
 
 ### Payload formats
 
@@ -240,8 +315,10 @@ vars = %{tenant_id: "acme", device_id: "d1"}
 | `:cbor`      | anything `CBOR` encodes                  | `{:cbor, "~> 1.0"}`                   |
 | `:arrow_ipc` | `%{schema: schema, batches: [batch]}`    | `{:arrow, github: "lawik/arrow"}`     |
 | `:opaque`    | a binary, untouched                      | —                                     |
+| `:empty`     | `nil`; a zero-byte body                  | —                                     |
 
-Actions take `:json` or `:cbor`; shadows `:json` or `:cbor`.
+Actions take `:json` or `:cbor`; shadows `:json` or `:cbor`; `:empty`
+is for commands only.
 
 ### The client
 

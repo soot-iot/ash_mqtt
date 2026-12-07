@@ -22,15 +22,39 @@ defmodule AshMqtt.Resource do
             as: :events_out,
             direction: :outbound
 
-          action :reboot,
-            topic: "tenants/:tenant_id/devices/:device_id/cmd/reboot"
+          # An Ash action of this resource, served by the backend:
+          # devices publish requests, the backend replies.
+          action :register,
+            topic: "tenants/:tenant_id/devices/:device_id/actions/register",
+            reply: true,
+            timeout: 5_000
 
-          action :read_config,
+          # A command handled by the device: the backend publishes, the
+          # device subscribes and (with `reply: true`) answers.
+          command :reboot,
+            topic: "tenants/:tenant_id/devices/:device_id/cmd/reboot",
+            payload_format: :empty
+
+          command :read_config,
             topic: "tenants/:tenant_id/devices/:device_id/cmd/read_config",
             reply: true,
             timeout: 5_000
         end
       end
+
+  ## Actions and commands
+
+  The two are mirror images:
+
+  |                      | `action`                              | `command`                               |
+  |----------------------|---------------------------------------|-----------------------------------------|
+  | handled by           | the backend (an Ash action)           | the device                              |
+  | request published by | the device                            | the backend                             |
+  | request topic        | `topic`                               | `topic`                                 |
+  | reply topic          | `<topic>/reply/<id>`                  | `<topic>/reply/<id>`                    |
+  | sent with            | `AshMqtt.Runtime.call/6`              | `AshMqtt.Runtime.send_command/6`        |
+  | served by            | `AshMqtt.Runtime.Listener`            | the device's own MQTT code              |
+  | default ACL          | the section's `acl`                   | `:device_owned`                         |
 
   Use `AshMqtt.Resource.Info` to introspect a resource's MQTT
   declarations at runtime, or `AshMqtt.BrokerConfig` to render
@@ -119,10 +143,62 @@ defmodule AshMqtt.Resource do
     ]
   }
 
+  @command %Spark.Dsl.Entity{
+    name: :command,
+    target: AshMqtt.Resource.Command,
+    args: [:name],
+    schema: [
+      name: [
+        type: :atom,
+        required: true,
+        doc:
+          "Name of the command. Unlike an `action` it does not refer to anything on the resource; the device handles it."
+      ],
+      topic: [
+        type: :string,
+        required: true,
+        doc:
+          "Topic pattern the backend publishes the command on and the device subscribes to, e.g. `tenants/:tenant_id/devices/:device_id/cmd/reboot`."
+      ],
+      reply: [
+        type: :boolean,
+        default: false,
+        doc:
+          "If true, the device answers: the backend supplies an MQTT 5 response topic `<topic>/reply/<id>` and the device publishes its reply there with the request's correlation data."
+      ],
+      timeout: [
+        type: :pos_integer,
+        default: 5_000,
+        doc:
+          "Milliseconds `AshMqtt.Runtime.send_command/6` waits for the reply when `reply: true`."
+      ],
+      payload_format: [
+        type: {:one_of, [:json, :cbor, :arrow_ipc, :opaque, :empty]},
+        doc:
+          "Format of the command payload. Defaults to the section-level payload_format. `:empty` is a command without a payload."
+      ],
+      reply_format: [
+        type: {:one_of, [:json, :cbor, :arrow_ipc, :opaque, :empty]},
+        doc:
+          "Format of the device's reply. Defaults to the command's payload format, or `:opaque` when that is `:empty`."
+      ],
+      qos: [
+        type: {:one_of, [0, 1, 2]},
+        doc: "Per-command QoS override. Defaults to the section-level qos."
+      ],
+      acl: [
+        type: {:one_of, [:device_owned, :tenant_isolated]},
+        default: :device_owned,
+        doc:
+          "ACL policy. `:device_owned` (the default, whatever the section-level acl is) lets a device subscribe only to its own command topic and publish only its own replies. `:tenant_isolated` opens both to every client of the tenant."
+      ]
+    ]
+  }
+
   @mqtt %Spark.Dsl.Section{
     name: :mqtt,
-    describe: "MQTT topic declarations and action exposure for this resource.",
-    entities: [@topic, @action],
+    describe: "MQTT topic declarations, action exposure and device commands for this resource.",
+    entities: [@topic, @action, @command],
     schema: [
       qos: [
         type: {:one_of, [0, 1, 2]},

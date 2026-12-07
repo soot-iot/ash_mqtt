@@ -367,6 +367,209 @@ defmodule AshMqtt.BrokerEnforcementIntegrationTest do
     end
   end
 
+  describe "commands handled by a device" do
+    # A simulated device: subscribes to one of its command topics and
+    # answers the way a device-side dispatcher does, on the request's
+    # response topic with its correlation data.
+    defp handle_command(device, topic, tag, reply) do
+      test = self()
+
+      Client.dispatch(device, topic, fn %Message{} = msg ->
+        send(test, {tag, msg})
+        reply.(msg)
+      end)
+    end
+
+    test "the backend sends a command, the device answers", ctx do
+      device = connect!(ctx, "acme", ctx.d1)
+      vars = %{tenant_id: "acme", device_id: ctx.d1}
+      topic = "tenants/acme/devices/#{ctx.d1}/cmd/read_config"
+
+      :ok =
+        handle_command(device, topic, :device, fn msg ->
+          %{"section" => section} = Jason.decode!(msg.payload)
+
+          {:reply, Jason.encode!(%{"section" => section, "dhcp" => true}),
+           content_type: "application/json"}
+        end)
+
+      assert {:ok, %{"section" => "net", "dhcp" => true}} =
+               Runtime.send_command(ctx.backend, Thing, :read_config, vars, %{"section" => "net"})
+
+      assert_receive {:device, %Message{topic: ^topic} = request}
+      assert request.content_type == "application/json"
+      assert String.starts_with?(request.response_topic, topic <> "/reply/")
+      assert is_binary(request.correlation_data)
+    end
+
+    test "a command without reply is delivered with an empty payload", ctx do
+      device = connect!(ctx, "acme", ctx.d1)
+      topic = "tenants/acme/devices/#{ctx.d1}/cmd/reboot"
+      :ok = handle_command(device, topic, :device, fn _msg -> :ok end)
+
+      assert :ok =
+               Runtime.send_command(ctx.backend, Thing, :reboot, %{
+                 tenant_id: "acme",
+                 device_id: ctx.d1
+               })
+
+      assert_receive {:device, %Message{topic: ^topic, payload: "", response_topic: nil}}, 5_000
+    end
+
+    test "payload and reply formats and qos 2 survive the round trip", ctx do
+      device = connect!(ctx, "acme", ctx.d1)
+      topic = "tenants/acme/devices/#{ctx.d1}/cmd/blob"
+
+      :ok =
+        Client.dispatch(
+          device,
+          topic,
+          fn msg ->
+            {:ok, body} = AshMqtt.Payload.encode(:cbor, %{"size" => byte_size(msg.payload)})
+            {:reply, body, qos: 2}
+          end,
+          qos: 2
+        )
+
+      assert {:ok, %{"size" => 4}} =
+               Runtime.send_command(
+                 ctx.backend,
+                 Thing,
+                 :blob,
+                 %{tenant_id: "acme", device_id: ctx.d1},
+                 <<0, 255, 1, 2>>
+               )
+    end
+
+    test "a device that is not there is a timeout", ctx do
+      assert {:error, :timeout} =
+               Runtime.send_command(
+                 ctx.backend,
+                 Thing,
+                 :read_config,
+                 %{tenant_id: "acme", device_id: ctx.d1},
+                 nil,
+                 timeout: 500
+               )
+    end
+
+    test "only the addressed device receives a command", ctx do
+      device = connect!(ctx, "acme", ctx.d1)
+      sibling = connect!(ctx, "acme", ctx.d2)
+      outsider = connect!(ctx, "globex", ctx.d1 <> "-g")
+      topic = "tenants/acme/devices/#{ctx.d1}/cmd/read_config"
+
+      for eavesdropper <- [sibling, outsider] do
+        listen(eavesdropper, topic, :leak)
+        listen(eavesdropper, "tenants/acme/devices/+/cmd/read_config", :leak)
+        listen(eavesdropper, "tenants/acme/devices/#{ctx.d1}/cmd/#", :leak)
+        listen(eavesdropper, "tenants/#", :leak)
+      end
+
+      :ok = handle_command(device, topic, :device, fn _msg -> {:reply, ~s({"ok":true})} end)
+
+      assert {:ok, %{"ok" => true}} =
+               Runtime.send_command(ctx.backend, Thing, :read_config, %{
+                 tenant_id: "acme",
+                 device_id: ctx.d1
+               })
+
+      assert_receive {:device, %Message{topic: ^topic}}
+      refute_received {:leak, _, _}
+    end
+
+    test "another device cannot answer for it, and nobody but the backend reads replies", ctx do
+      device = connect!(ctx, "acme", ctx.d1)
+      sibling = connect!(ctx, "acme", ctx.d2)
+      outsider = connect!(ctx, "globex", ctx.d1 <> "-g")
+      replies = "tenants/acme/devices/#{ctx.d1}/cmd/read_config/reply"
+
+      listen(ctx.backend, replies <> "/+", :backend)
+
+      # devices may publish replies, not read them, not even their own
+      for client <- [device, sibling, outsider] do
+        listen(client, replies <> "/+", :leak)
+        listen(client, replies <> "/abc", :leak)
+      end
+
+      send_msg(sibling, replies <> "/abc", "spoofed-by-sibling")
+      send_msg(outsider, replies <> "/abc", "spoofed-by-outsider")
+      send_msg(device, replies <> "/abc", "genuine")
+
+      topic = replies <> "/abc"
+      assert_receive {:backend, ^topic, "genuine"}, 5_000
+      refute_received {:backend, _, _}
+      refute_received {:leak, _, _}
+    end
+
+    test "a spoofed reply does not complete a pending command", ctx do
+      sibling = connect!(ctx, "acme", ctx.d2)
+      vars = %{tenant_id: "acme", device_id: ctx.d1}
+      topic = "tenants/acme/devices/#{ctx.d1}/cmd/read_config"
+
+      # The sibling cannot see the request, so give it the response
+      # topic and correlation data through a backend observer: even
+      # knowing both, its reply does not get through.
+      observer = connect!(ctx, "backend", "observer-" <> ctx.d1)
+      test = self()
+
+      :ok =
+        Client.dispatch(observer, topic, fn %Message{} = msg ->
+          result =
+            Client.publish(sibling, msg.response_topic, ~s({"spoofed":true}),
+              qos: 1,
+              correlation_data: msg.correlation_data
+            )
+
+          send(test, {:spoof_attempted, result})
+        end)
+
+      assert {:error, :timeout} =
+               Runtime.send_command(ctx.backend, Thing, :read_config, vars, nil, timeout: 2_000)
+
+      assert_received {:spoof_attempted, _}
+    end
+
+    test "a device cannot issue commands, to itself or to others", ctx do
+      device = connect!(ctx, "acme", ctx.d1)
+      sibling = connect!(ctx, "acme", ctx.d2)
+
+      own = "tenants/acme/devices/#{ctx.d1}/cmd/reboot"
+      other = "tenants/acme/devices/#{ctx.d2}/cmd/reboot"
+      listen(device, own, :device)
+      listen(sibling, other, :sibling)
+
+      send_msg(device, own, "self-issued")
+      send_msg(device, other, "issued-to-sibling")
+      send_msg(ctx.backend, other, "from-backend")
+      send_msg(ctx.backend, own, "from-backend")
+
+      assert_receive {:device, ^own, "from-backend"}, 5_000
+      assert_receive {:sibling, ^other, "from-backend"}, 5_000
+      refute_received {:device, _, _}
+      refute_received {:sibling, _, _}
+    end
+
+    test "acl: :tenant_isolated opens a command to the whole tenant, not beyond", ctx do
+      sibling = connect!(ctx, "acme", ctx.d2)
+      outsider = connect!(ctx, "globex", ctx.d1 <> "-g")
+      topic = "tenants/acme/devices/#{ctx.d1}/cmd/locate"
+
+      listen(outsider, topic, :leak)
+
+      :ok =
+        handle_command(sibling, topic, :sibling, fn _msg -> {:reply, ~s({"by":"sibling"})} end)
+
+      assert {:ok, %{"by" => "sibling"}} =
+               Runtime.send_command(ctx.backend, Thing, :locate, %{
+                 tenant_id: "acme",
+                 device_id: ctx.d1
+               })
+
+      refute_received {:leak, _, _}
+    end
+  end
+
   defp eventually(fun, attempts \\ 50) do
     cond do
       fun.() -> true

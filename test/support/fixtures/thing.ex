@@ -1,6 +1,6 @@
 defmodule AshMqtt.Test.Fixtures.Thing do
   @moduledoc """
-  Fixture that uses every ACL policy and every action type. The broker
+  Fixture that uses every ACL policy, every action type and commands. The broker
   enforcement tests render it into real broker configuration and the
   action tests serve it through `AshMqtt.Runtime.Listener`.
   """
@@ -127,5 +127,27 @@ defmodule AshMqtt.Test.Fixtures.Thing do
 
     action :retire,
       topic: "tenants/:tenant_id/devices/:device_id/actions/retire"
+
+    # Handled by the device; the layout is the one soot_device uses.
+    command :reboot,
+      topic: "tenants/:tenant_id/devices/:device_id/cmd/reboot",
+      payload_format: :empty
+
+    command :read_config,
+      topic: "tenants/:tenant_id/devices/:device_id/cmd/read_config",
+      reply: true,
+      timeout: 3_000
+
+    command :blob,
+      topic: "tenants/:tenant_id/devices/:device_id/cmd/blob",
+      reply: true,
+      payload_format: :opaque,
+      reply_format: :cbor,
+      qos: 2
+
+    command :locate,
+      topic: "tenants/:tenant_id/devices/:device_id/cmd/locate",
+      reply: true,
+      acl: :tenant_isolated
   end
 end

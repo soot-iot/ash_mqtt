@@ -7,6 +7,19 @@ the project adheres to semantic versioning.
 ## [Unreleased]
 
 ### Added
+- `command` declaration in the `mqtt` section: a request the backend
+  sends to a device, with `topic`, `reply`, `timeout`, `payload_format`,
+  `reply_format`, `qos` and `acl` (`:device_owned` by default,
+  regardless of the section's `acl`). Devices get subscribe on the
+  command topic and publish on `<topic>/reply/+` in both ACL renderers.
+- `AshMqtt.Runtime.send_command/6` publishes a declared command and,
+  for `reply: true`, waits for the device's reply on
+  `<topic>/reply/<id>`.
+- `AshMqtt.BrokerConfig.commands/1`, `command_descriptors/1` (commands
+  with every default resolved, for contract bundles) and
+  `reply_pattern/1`; `AshMqtt.Resource.Info.commands/1`, `command/2`
+  and `effective_reply_format/2`.
+- Payload format `:empty` (a zero-byte body), for commands.
 - `AshMqtt.Runtime.Listener` serves declared actions: it subscribes to
   the action topics, turns each message into a call of the Ash action
   (topic placeholders as trusted input, `AshMqtt.Actor` as actor,
@@ -53,6 +66,8 @@ the project adheres to semantic versioning.
   granted when the topic's `direction` includes it.
 - Action topics are publish-only for devices and `<topic>/reply/+` is
   subscribe-only (both were read-write).
+- Two actions or commands of a resource can no longer share a name
+  (per kind) or a topic pattern; both are compile errors.
 - Compile-time validation: an `action` must name an Ash action of the
   resource; its payload format must be `:json` or `:cbor` and its ACL
   `:tenant_isolated` or `:device_owned`; a `:tenant_isolated` pattern

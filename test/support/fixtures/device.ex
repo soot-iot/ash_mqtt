@@ -56,6 +56,15 @@ defmodule AshMqtt.Test.Fixtures.Device do
       topic: "tenants/:tenant_id/devices/:device_id/cmd/read_config",
       reply: true,
       timeout: 3_000
+
+    command :restart,
+      topic: "tenants/:tenant_id/devices/:device_id/commands/restart",
+      payload_format: :empty
+
+    command :get_config,
+      topic: "tenants/:tenant_id/devices/:device_id/commands/get_config",
+      reply: true,
+      timeout: 2_000
   end
 end
 

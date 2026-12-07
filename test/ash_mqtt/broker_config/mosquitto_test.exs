@@ -17,7 +17,24 @@ defmodule AshMqtt.BrokerConfig.MosquittoTest do
       assert out =~ "pattern read tenants/%u/devices/+/cmd\n"
       assert out =~ "pattern write tenants/%u/devices/+/up\n"
       assert out =~ "pattern write tenants/%u/devices/+/state\n"
-      refute out =~ "%c"
+
+      refute out
+             |> String.split("\n")
+             |> Enum.reject(&(&1 =~ "/commands/"))
+             |> Enum.any?(&(&1 =~ "%c"))
+    end
+
+    test "commands: read on the command topic, write on the reply subtopic, device-owned" do
+      out = Mosquitto.render([Device])
+
+      assert out =~ "pattern read tenants/%u/devices/%c/commands/restart\n"
+      assert out =~ "pattern read tenants/%u/devices/%c/commands/get_config\n"
+      assert out =~ "pattern write tenants/%u/devices/%c/commands/get_config/reply/+\n"
+      refute out =~ "commands/restart/reply"
+
+      thing = Mosquitto.render([Thing])
+      assert thing =~ "pattern read tenants/%u/devices/+/cmd/locate\n"
+      assert thing =~ "pattern write tenants/%u/devices/+/cmd/locate/reply/+\n"
     end
 
     test ":device_owned binds %u and %c" do

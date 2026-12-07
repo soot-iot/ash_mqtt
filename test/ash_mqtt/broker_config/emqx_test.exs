@@ -9,10 +9,11 @@ defmodule AshMqtt.BrokerConfig.EMQXTest do
     test "identity guards, one allow rule per grant for all clients, then a deny-all" do
       rules = EMQX.rules([Device])
 
-      # 2 guards, 3 topics + 2 action requests + 1 reply subtopic, the terminal deny.
-      assert length(rules) == 9
+      # 2 guards, 3 topics + 2 action requests + 1 reply subtopic,
+      # 2 commands + 1 command reply subtopic, the terminal deny.
+      assert length(rules) == 12
       {guards, rest} = Enum.split(rules, 2)
-      {grants, [terminal]} = Enum.split(rest, 6)
+      {grants, [terminal]} = Enum.split(rest, 9)
 
       assert [
                %{permission: :deny, who: {:username_re, "[+#/]"}, action: :all, topics: ["#"]},
@@ -35,7 +36,29 @@ defmodule AshMqtt.BrokerConfig.EMQXTest do
 
       assert by_topic["tenants/${username}/devices/+/cmd"] == :subscribe
       assert by_topic["tenants/${username}/devices/+/up"] == :publish
-      refute Enum.any?(Map.keys(by_topic), &(&1 =~ "${clientid}"))
+
+      refute by_topic
+             |> Map.keys()
+             |> Enum.reject(&(&1 =~ "/commands/"))
+             |> Enum.any?(&(&1 =~ "${clientid}"))
+    end
+
+    test "commands: subscribe on the command topic, publish on the reply subtopic" do
+      by_topic = Map.new(EMQX.rules([Device]), &{hd(&1.topics), &1.action})
+
+      restart = "tenants/${username}/devices/${clientid}/commands/restart"
+      get_config = "tenants/${username}/devices/${clientid}/commands/get_config"
+
+      # :device_owned although the section says :tenant_isolated
+      assert by_topic[restart] == :subscribe
+      assert by_topic[get_config] == :subscribe
+      assert by_topic[get_config <> "/reply/+"] == :publish
+      refute Map.has_key?(by_topic, restart <> "/reply/+")
+
+      # opt-in to tenant-wide
+      thing = Map.new(EMQX.rules([Thing]), &{hd(&1.topics), &1.action})
+      assert thing["tenants/${username}/devices/+/cmd/locate"] == :subscribe
+      assert thing["tenants/${username}/devices/+/cmd/locate/reply/+"] == :publish
     end
 
     test ":device_owned binds username and client id" do

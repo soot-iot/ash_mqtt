@@ -55,6 +55,14 @@ defmodule AshMqtt.PayloadTest do
   end
 
   test "formats/0 is what the DSL accepts" do
-    assert Payload.formats() == [:json, :cbor, :arrow_ipc, :opaque]
+    assert Payload.formats() == [:json, :cbor, :arrow_ipc, :opaque, :empty]
+  end
+
+  test ":empty is a zero-byte body" do
+    assert Payload.encode(:empty, nil) == {:ok, ""}
+    assert Payload.decode(:empty, "") == {:ok, nil}
+    assert {:error, {:invalid_payload, _}} = Payload.encode(:empty, %{})
+    assert {:error, {:invalid_payload, _}} = Payload.decode(:empty, "x")
+    assert Payload.content_type(:empty) == nil
   end
 end

@@ -168,6 +168,100 @@ defmodule AshMqtt.RuntimeTest do
     end
   end
 
+  describe "send_command/6" do
+    test "a command without reply is a publish with the declared format and qos", ctx do
+      assert :ok = Runtime.send_command(ctx.client, Thing, :reboot, @vars)
+
+      [msg] = TestTransport.published(ctx.transport)
+      assert msg.topic == "tenants/acme/devices/d1/cmd/reboot"
+      assert msg.payload == ""
+      assert msg.qos == 1
+      assert msg.retain == false
+      assert msg.response_topic == nil
+    end
+
+    test "a reply: true command waits for the device's reply on <topic>/reply/<id>", ctx do
+      task =
+        Task.async(fn ->
+          Runtime.send_command(ctx.client, Thing, :read_config, @vars, %{"section" => "net"})
+        end)
+
+      request = await_published(ctx.transport)
+      assert request.topic == "tenants/acme/devices/d1/cmd/read_config"
+      assert request.payload == ~s({"section":"net"})
+      assert request.content_type == "application/json"
+      assert request.qos == 1
+
+      assert "tenants/acme/devices/d1/cmd/read_config/reply/" <> id = request.response_topic
+      assert id =~ ~r/^[0-9a-f]{32}$/
+      assert request.response_topic in TestTransport.subscriptions(ctx.transport)
+
+      TestTransport.deliver(
+        ctx.transport,
+        Message.new(request.response_topic, ~s({"dhcp":true}),
+          correlation_data: request.correlation_data
+        )
+      )
+
+      assert Task.await(task) == {:ok, %{"dhcp" => true}}
+    end
+
+    test "payload and reply formats are applied separately", ctx do
+      task =
+        Task.async(fn -> Runtime.send_command(ctx.client, Thing, :blob, @vars, <<1, 2, 3>>) end)
+
+      request = await_published(ctx.transport)
+      assert request.payload == <<1, 2, 3>>
+      assert request.qos == 2
+
+      {:ok, reply} = AshMqtt.Payload.encode(:cbor, %{"stored" => 3})
+
+      TestTransport.deliver(
+        ctx.transport,
+        Message.new(request.response_topic, reply, correlation_data: request.correlation_data)
+      )
+
+      assert Task.await(task) == {:ok, %{"stored" => 3}}
+    end
+
+    test "a reply that is not in the reply format is an error carrying the message", ctx do
+      task = Task.async(fn -> Runtime.send_command(ctx.client, Thing, :read_config, @vars) end)
+      request = await_published(ctx.transport)
+      assert request.payload == "null"
+
+      TestTransport.deliver(
+        ctx.transport,
+        Message.new(request.response_topic, "not json",
+          correlation_data: request.correlation_data
+        )
+      )
+
+      assert {:error, {:invalid_reply, _detail, %Message{payload: "not json"}}} = Task.await(task)
+    end
+
+    test "times out when the device does not answer; timeout: overrides the declaration", ctx do
+      assert {:error, :timeout} =
+               Runtime.send_command(ctx.client, Thing, :read_config, @vars, nil, timeout: 50)
+    end
+
+    test "reports unknown commands, missing variables and unencodable payloads", ctx do
+      assert {:error, {:unknown_command, Thing, :nope}} =
+               Runtime.send_command(ctx.client, Thing, :nope, @vars)
+
+      # an action is not a command
+      assert {:error, {:unknown_command, Thing, :echo}} =
+               Runtime.send_command(ctx.client, Thing, :echo, @vars)
+
+      assert {:error, {:missing_variable, :device_id}} =
+               Runtime.send_command(ctx.client, Thing, :reboot, %{tenant_id: "acme"})
+
+      assert {:error, {:invalid_payload, _}} =
+               Runtime.send_command(ctx.client, Thing, :reboot, @vars, %{"unexpected" => 1})
+
+      assert TestTransport.published(ctx.transport) == []
+    end
+  end
+
   defp await_published(transport, attempts \\ 50) do
     case TestTransport.published(transport) do
       [msg | _] ->

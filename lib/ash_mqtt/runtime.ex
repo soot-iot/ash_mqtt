@@ -20,8 +20,14 @@ defmodule AshMqtt.Runtime do
         AshMqtt.Runtime.call(client, MyApp.Device, :read_config,
           %{tenant_id: "acme", device_id: "d1"})
 
-  Topics are looked up by their `as:` name, actions by their name. The
-  client has to be allowed to use the topic by the broker.
+      # Send a declared command to a device and wait for its answer.
+      {:ok, config} =
+        AshMqtt.Runtime.send_command(backend_client, MyApp.Device, :read_config,
+          %{tenant_id: "acme", device_id: "d1"})
+
+  Topics are looked up by their `as:` name, actions and commands by
+  their name. The client has to be allowed to use the topic by the
+  broker.
   """
 
   require Logger
@@ -129,6 +135,70 @@ defmodule AshMqtt.Runtime do
     end
   end
 
+  @doc """
+  Send the declared command `name` of `resource` to a device.
+
+  `vars` fills the topic placeholders and so names the device
+  (`%{tenant_id: "acme", device_id: "d1"}`); `payload` is encoded with
+  the command's `payload_format` (leave it `nil` for `:empty`).
+
+  For a command without `reply: true` this returns `:ok` once the
+  command is published; with QoS 1 or 2 that means the broker took it,
+  not that a device was listening.
+
+  For a `reply: true` command the request carries the response topic
+  `<command topic>/reply/<id>` and correlation data. The call waits up
+  to the declared `timeout` (override with `timeout:`) and returns:
+
+    * `{:ok, reply}` — the device's reply, decoded with the command's
+      `reply_format`. What a reply means, including how a device
+      reports a failure, is up to the device.
+    * `{:error, :timeout}` — no reply in time: the device is offline,
+      does not handle the command, or was too slow.
+    * `{:error, {:invalid_reply, detail, message}}` — a reply arrived
+      but is not in the reply format; `message` is the raw
+      `AshMqtt.Runtime.Message`.
+
+  The client has to be a backend client: under the generated ACLs only
+  `:backend_users` may publish commands and read replies.
+  """
+  @spec send_command(Client.t(), module(), atom(), vars(), term(), keyword()) ::
+          :ok | {:ok, term()} | {:error, term()}
+  def send_command(client, resource, name, vars, payload \\ nil, opts \\ []) do
+    with {:ok, command} <- fetch_command(resource, name),
+         {:ok, topic} <- Topic.expand(command.topic, vars),
+         format = Info.effective_payload_format(resource, command),
+         {:ok, body} <- Payload.encode(format, payload) do
+      publish_opts = [
+        qos: Info.effective_qos(resource, command),
+        content_type: Payload.content_type(format)
+      ]
+
+      if command.reply do
+        timeout = Keyword.get(opts, :timeout, command.timeout)
+        reply_format = Info.effective_reply_format(resource, command)
+        invoke_opts = [payload: body, timeout: timeout] ++ publish_opts
+        command_request(client, topic, reply_format, invoke_opts)
+      else
+        Client.publish(client, topic, body, publish_opts)
+      end
+    end
+  end
+
+  defp command_request(client, topic, reply_format, invoke_opts) do
+    with {:ok, %Message{} = reply} <- Client.invoke(client, topic, invoke_opts) do
+      decode_reply(reply_format, reply)
+    end
+  end
+
+  defp decode_reply(format, %Message{} = reply) do
+    case Payload.decode(format, reply.payload) do
+      {:ok, decoded} -> {:ok, decoded}
+      {:error, {:invalid_payload, detail}} -> {:error, {:invalid_reply, detail, reply}}
+      {:error, other} -> {:error, other}
+    end
+  end
+
   defp request(client, topic, format, invoke_opts) do
     with {:ok, %Message{payload: reply}} <- Client.invoke(client, topic, invoke_opts),
          {:ok, decoded} <- Payload.decode(format, reply) do
@@ -181,6 +251,13 @@ defmodule AshMqtt.Runtime do
     case Enum.find(AshMqtt.BrokerConfig.actions(resource), &(&1.name == name)) do
       nil -> {:error, {:unknown_action, resource, name}}
       action -> {:ok, action}
+    end
+  end
+
+  defp fetch_command(resource, name) do
+    case Enum.find(AshMqtt.BrokerConfig.commands(resource), &(&1.name == name)) do
+      nil -> {:error, {:unknown_command, resource, name}}
+      command -> {:ok, command}
     end
   end
 end

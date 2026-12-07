@@ -229,6 +229,89 @@ defmodule AshMqtt.ResourceTest do
       end
     end
 
+    test "a command needs no Ash action and is :device_owned by default" do
+      assert_raise Spark.Error.DslError, ~r/`:device_id` placeholder/, fn ->
+        compile_resource(
+          "CommandNoDevice",
+          ~s(command :reboot, topic: "tenants/:tenant_id/reboot")
+        )
+      end
+
+      compile_resource(
+        "CommandOk",
+        ~s(command :reboot, topic: "tenants/:tenant_id/devices/:device_id/cmd/reboot")
+      )
+
+      module = AshMqtt.ResourceTest.CommandOk
+
+      command = Info.command(module, :reboot)
+      assert command.reply == false
+      assert command.timeout == 5_000
+      assert Info.effective_acl(module, command) == :device_owned
+      assert Info.effective_payload_format(module, command) == :json
+      assert Info.command(module, :nope) == nil
+    end
+
+    test "a :tenant_isolated command needs :tenant_id; public policies are not accepted" do
+      assert_raise Spark.Error.DslError, ~r/`:tenant_id` placeholder/, fn ->
+        compile_resource(
+          "CommandNoTenant",
+          ~s(command :reboot, topic: "devices/:device_id/reboot", acl: :tenant_isolated)
+        )
+      end
+
+      assert_raise Spark.Error.DslError, fn ->
+        compile_resource(
+          "CommandPublic",
+          ~s(command :reboot, topic: "devices/:device_id/reboot", acl: :public_subscribe)
+        )
+      end
+    end
+
+    test "reply_format needs reply: true and cannot be :empty" do
+      assert_raise Spark.Error.DslError, ~r/reply_format but not `reply: true`/, fn ->
+        compile_resource(
+          "CommandReplyFormat",
+          ~s(command :x, topic: "devices/:device_id/x", reply_format: :json)
+        )
+      end
+
+      assert_raise Spark.Error.DslError, ~r/reply_format :empty/, fn ->
+        compile_resource(
+          "CommandEmptyReply",
+          ~s(command :x, topic: "devices/:device_id/x", reply: true, reply_format: :empty)
+        )
+      end
+    end
+
+    test "the reply format of an :empty command is :opaque unless set" do
+      module = AshMqtt.ResourceTest.CommandEmpty
+
+      compile_resource("CommandEmpty", """
+      command :a, topic: "devices/:device_id/a", reply: true, payload_format: :empty
+      command :b, topic: "devices/:device_id/b", reply: true, payload_format: :empty, reply_format: :json
+      """)
+
+      assert Info.effective_reply_format(module, Info.command(module, :a)) == :opaque
+      assert Info.effective_reply_format(module, Info.command(module, :b)) == :json
+    end
+
+    test "names and topics of actions and commands must be unique" do
+      assert_raise Spark.Error.DslError, ~r/command :x is declared more than once/, fn ->
+        compile_resource("CommandTwice", """
+        command :x, topic: "devices/:device_id/x"
+        command :x, topic: "devices/:device_id/y"
+        """)
+      end
+
+      assert_raise Spark.Error.DslError, ~r/used by more than one action or command/, fn ->
+        compile_resource("CommandSameTopic", """
+        action :read, topic: "tenants/:tenant_id/devices/:device_id/x"
+        command :x, topic: "tenants/:tenant_id/devices/:device_id/x"
+        """)
+      end
+    end
+
     test ":protobuf is not a payload format" do
       assert_raise Spark.Error.DslError, fn ->
         compile_resource("Protobuf", ~s(topic "tenants/:tenant_id/x", payload_format: :protobuf))
