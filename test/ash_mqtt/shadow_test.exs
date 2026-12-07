@@ -76,7 +76,7 @@ defmodule AshMqtt.ShadowTest do
           end
 
           mqtt_shadow do
-            qos(1)
+            qos 1
           end
         end
       end

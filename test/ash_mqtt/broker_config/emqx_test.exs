@@ -61,8 +61,8 @@ defmodule AshMqtt.BrokerConfig.EMQXTest do
         end
 
         mqtt do
-          payload_format(:opaque)
-          topic("blob/:device_id", as: :blob)
+          payload_format :opaque
+          topic "blob/:device_id", as: :blob
         end
       end
 
