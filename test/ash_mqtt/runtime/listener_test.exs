@@ -283,7 +283,8 @@ defmodule AshMqtt.Runtime.ListenerTest do
 
       assert_receive {:test_transport_connected, first}
       TestTransport.drop(first)
-      assert_receive {:test_transport_connected, second}, 1_000
+      # well inside the client's default first retry of 500 ms
+      assert_receive {:test_transport_connected, second}, 250
 
       assert eventually(fn -> Client.connected?(Listener.client(listener)) end)
 

@@ -19,8 +19,9 @@ defmodule AshMqtt.Runtime.Listener do
 
     * `:resources` — resources whose actions to serve (required).
     * `:client` — an already running `AshMqtt.Runtime.Client` to use.
-      Without it the listener starts its own from `:transport` and
-      `:transport_opts`.
+      Without it the listener starts its own from `:transport`,
+      `:transport_opts` and `:reconnect` (see
+      `AshMqtt.Runtime.Client.start_link/1`).
     * `:actor` — `(AshMqtt.Actor.t(), AshMqtt.Runtime.Message.t() -> term())`,
       maps the default actor to the actor passed to Ash.
     * `:tenant` — `(AshMqtt.Actor.t(), AshMqtt.Runtime.Message.t() -> term())`,
@@ -184,7 +185,7 @@ defmodule AshMqtt.Runtime.Listener do
         {:ok, client}
 
       :error ->
-        Client.start_link(Keyword.take(opts, [:transport, :transport_opts, :reply_prefix]))
+        Client.start_link(Keyword.take(opts, [:transport, :transport_opts, :reconnect]))
     end
   end
 
