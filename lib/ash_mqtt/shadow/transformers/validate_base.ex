@@ -15,7 +15,7 @@ defmodule AshMqtt.Shadow.Transformers.ValidateBase do
   @impl true
   def transform(dsl_state) do
     base = Transformer.get_option(dsl_state, [:mqtt_shadow], :base)
-    acl = Transformer.get_option(dsl_state, [:mqtt_shadow], :acl, :tenant_isolated)
+    acl = Transformer.get_option(dsl_state, [:mqtt_shadow], :acl, :device_owned)
 
     with true <- is_binary(base),
          {:error, message} <- AshMqtt.Acl.validate(acl, base) do

@@ -117,7 +117,26 @@ defmodule AshMqtt.ShadowTest do
       end
     end
 
-    test "rejects a base without the placeholder the acl isolates on" do
+    test "the default acl is :device_owned and needs a :device_id placeholder" do
+      assert_raise Spark.Error.DslError, ~r/`:device_id` placeholder/, fn ->
+        defmodule NoDeviceBase do
+          use Ash.Resource,
+            domain: AshMqtt.Test.Fixtures.Domain,
+            data_layer: Ash.DataLayer.Ets,
+            extensions: [AshMqtt.Shadow]
+
+          attributes do
+            uuid_primary_key :id
+          end
+
+          mqtt_shadow do
+            base "tenants/:tenant_id/shadow"
+          end
+        end
+      end
+    end
+
+    test "rejects a :tenant_isolated base without :tenant_id" do
       assert_raise Spark.Error.DslError, ~r/`:tenant_id` placeholder/, fn ->
         defmodule NoTenantBase do
           use Ash.Resource,
@@ -131,9 +150,45 @@ defmodule AshMqtt.ShadowTest do
 
           mqtt_shadow do
             base "devices/:device_id/shadow"
+            acl :tenant_isolated
           end
         end
       end
+    end
+
+    test "without an acl a device reaches only its own shadow" do
+      defmodule DefaultAclShadow do
+        use Ash.Resource,
+          domain: AshMqtt.Test.Fixtures.Domain,
+          data_layer: Ash.DataLayer.Ets,
+          extensions: [AshMqtt.Shadow]
+
+        attributes do
+          uuid_primary_key :id
+        end
+
+        mqtt_shadow do
+          base "tenants/:tenant_id/devices/:device_id/shadow"
+        end
+      end
+
+      assert Info.mqtt_shadow_acl!(DefaultAclShadow) == :device_owned
+      assert Enum.all?(Info.topics(DefaultAclShadow), &(&1.acl == :device_owned))
+
+      mosquitto = AshMqtt.BrokerConfig.Mosquitto.render([DefaultAclShadow])
+
+      assert mosquitto =~ """
+             pattern read tenants/%u/devices/%c/shadow/desired
+             pattern write tenants/%u/devices/%c/shadow/reported
+             pattern read tenants/%u/devices/%c/shadow/delta
+             pattern write tenants/%u/devices/%c/shadow/get
+             """
+
+      refute mosquitto =~ "devices/+/shadow"
+
+      emqx = AshMqtt.BrokerConfig.EMQX.render([DefaultAclShadow])
+      assert emqx =~ "tenants/${username}/devices/${clientid}/shadow/reported"
+      refute emqx =~ "devices/+/shadow"
     end
 
     test "accepts a single-tenant base under :device_owned" do
@@ -149,7 +204,6 @@ defmodule AshMqtt.ShadowTest do
 
         mqtt_shadow do
           base "devices/:device_id/shadow"
-          acl :device_owned
         end
       end
 

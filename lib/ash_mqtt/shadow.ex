@@ -32,7 +32,7 @@ defmodule AshMqtt.Shadow do
           qos 1
           retain true
           payload_format :json
-          acl :tenant_isolated
+          acl :device_owned
 
           desired_attributes [:led, :sample_rate, :firmware_version]
           reported_attributes [:led, :sample_rate, :firmware_version, :uptime_s]
@@ -45,11 +45,16 @@ defmodule AshMqtt.Shadow do
 
   ## ACL
 
-  The section's `acl` applies to all four topics. Under the default,
-  `:tenant_isolated`, every client of a tenant can read the desired
-  state and write the reported state of every device of that tenant.
-  Use `acl :device_owned` when devices must only reach their own
-  shadow.
+  The section's `acl` applies to all four topics. The default,
+  `:device_owned`, needs a `:device_id` placeholder in `base` and lets
+  a device reach only its own shadow: the broker ties `:device_id` to
+  the client id (and `:tenant_id`, when the base has one, to the
+  username).
+
+  `acl :tenant_isolated` is there for shadows that belong to a tenant
+  rather than to one device: every client of the tenant can then read
+  the desired state and write the reported state of every shadow of
+  that tenant.
   """
 
   @doc """
@@ -105,7 +110,9 @@ defmodule AshMqtt.Shadow do
       ],
       acl: [
         type: {:one_of, [:tenant_isolated, :device_owned, :public_subscribe, :public_publish]},
-        default: :tenant_isolated
+        default: :device_owned,
+        doc:
+          "ACL policy of the four topics. `:device_owned` (the default) lets a device reach only its own shadow; `:tenant_isolated` opens every shadow of a tenant to every client of that tenant."
       ],
       desired_attributes: [
         type: {:list, :atom},

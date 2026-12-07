@@ -1,7 +1,9 @@
 defmodule AshMqtt.Test.Fixtures.ThingShadow do
   @moduledoc """
-  Per-device shadow used by the integration suite: `:device_owned`, so
-  a device reaches only its own shadow, with declared attribute lists.
+  Per-device shadow used by the integration suite, with declared
+  attribute lists. It names no `acl`, so the suite enforces the
+  section's default (`:device_owned`: a device reaches only its own
+  shadow).
   """
 
   use Ash.Resource,
@@ -23,7 +25,6 @@ defmodule AshMqtt.Test.Fixtures.ThingShadow do
     qos 1
     retain true
     payload_format :json
-    acl :device_owned
 
     desired_attributes [:led, :sample_rate, :label]
     reported_attributes [:led, :sample_rate, :label, :uptime_s]
