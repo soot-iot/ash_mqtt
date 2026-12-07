@@ -130,29 +130,44 @@ defmodule AshMqtt.Test.BrokerEnv do
   @doc """
   Install the HTTP authenticator in EMQX with
   `mix ash_mqtt.push.emqx_auth`, pointing at the test's stub endpoint
-  on `port` of the host.
+  on `port` of the host, over https. `extra` are further arguments of
+  the task; by default the broker verifies the endpoint with the test
+  CA (`--auth-cacertfile`).
   """
-  @spec push_emqx_authenticator!(endpoint(), pos_integer(), String.t()) :: :ok
-  def push_emqx_authenticator!(%{broker: :emqx} = endpoint, port, secret) do
+  @spec push_emqx_authenticator!(endpoint(), pos_integer(), String.t(), [String.t()]) :: :ok
+  def push_emqx_authenticator!(
+        %{broker: :emqx} = endpoint,
+        port,
+        secret,
+        extra \\ ["--auth-cacertfile", broker_cacertfile()]
+      ) do
     api = emqx_api(endpoint)
     await_api!(api)
 
     quietly(fn ->
       Mix.Task.rerun(
         "ash_mqtt.push.emqx_auth",
-        ["--auth-url", auth_stub_url(port), "--secret", secret | api_args(api)]
+        ["--auth-url", auth_stub_url(port), "--secret", secret] ++ extra ++ api_args(api)
       )
     end)
 
     :ok
   end
 
-  @doc "The URL under which the broker reaches a port of the test's host."
+  @doc "The name under which the broker reaches the test's host."
+  @spec auth_stub_host() :: String.t()
+  def auth_stub_host, do: System.get_env("MQTT_AUTH_STUB_HOST", "host.docker.internal")
+
+  @doc "The https URL under which the broker reaches a port of the test's host."
   @spec auth_stub_url(pos_integer()) :: String.t()
-  def auth_stub_url(port) do
-    host = System.get_env("MQTT_AUTH_STUB_HOST", "host.docker.internal")
-    "http://#{host}:#{port}/mqtt/auth"
-  end
+  def auth_stub_url(port), do: "https://#{auth_stub_host()}:#{port}/mqtt/auth"
+
+  @doc """
+  Path of the test CA's certificate inside the broker's container (the
+  compose stack mounts `docker/pki` at `/pki`).
+  """
+  @spec broker_cacertfile() :: String.t()
+  def broker_cacertfile, do: System.get_env("MQTT_BROKER_CACERTFILE", "/pki/ca.pem")
 
   @doc "Remove the HTTP authenticator again, leaving the built-in database."
   @spec remove_emqx_authenticator!(endpoint()) :: :ok
@@ -163,6 +178,14 @@ defmodule AshMqtt.Test.BrokerEnv do
       {:ok, status, _} when status in [204, 404] -> :ok
       other -> raise "could not remove the EMQX HTTP authenticator: #{inspect(other)}"
     end
+  end
+
+  @doc "The HTTP authenticator as EMQX's REST API returns it."
+  @spec emqx_authenticator(endpoint()) :: map()
+  def emqx_authenticator(%{broker: :emqx} = endpoint) do
+    request = %{method: :get, path: "/api/v5/authentication/password_based%3Ahttp"}
+    {:ok, 200, body} = Api.httpc_request(request, emqx_api(endpoint))
+    Jason.decode!(body)
   end
 
   @doc "Ids of the authenticators in EMQX's global chain, in order."

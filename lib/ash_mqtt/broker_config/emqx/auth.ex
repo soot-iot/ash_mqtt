@@ -86,8 +86,23 @@ defmodule AshMqtt.BrokerConfig.EMQX.Auth do
   `authorization: Bearer <secret>` to the request; `:headers` sets any
   other header. EMQX stores the header in its configuration and
   returns it from `GET /api/v5/authentication`, so treat the EMQX API
-  credentials as holders of the secret. Use an `https://` URL when the
-  request leaves the host.
+  credentials as holders of the secret.
+
+  ## Use https
+
+  The request carries the shared secret and the answer decides who gets
+  in, so **the URL should be `https://` in production**. Over plain
+  HTTP, anyone on the path between broker and backend reads the secret
+  and can answer in the backend's place. Plain `http://` is for a
+  backend on the broker's own host or a development setup.
+
+  For an `https://` URL the authenticator verifies the backend's
+  certificate and host name (`verify = verify_peer`). `:cacertfile`
+  names the CA certificate file, on the broker's disk, to verify it
+  with; without one EMQX uses the operating system's trust store,
+  which is right for a publicly issued certificate and wrong for a
+  private CA. `verify: false` turns verification off and is only for
+  development.
 
   ## Getting it into the broker
 
@@ -152,9 +167,18 @@ defmodule AshMqtt.BrokerConfig.EMQX.Auth do
       An `"authorization"` entry here wins over `:secret`.
     * `:request_timeout` — how long EMQX waits for the answer before it
       treats the request as `ignore` (default `"5s"`).
-    * `:ssl` — map merged into the authenticator's `ssl` settings, for
-      example `%{cacertfile: "/etc/emqx/certs/backend-ca.pem"}`. For an
-      `https://` URL it starts as `%{enable: true, verify: "verify_peer"}`.
+    * `:cacertfile` — path, on the broker's disk, of the CA certificate
+      (PEM) EMQX verifies the backend's certificate with. Only for an
+      `https://` URL. Without it EMQX uses the operating system's trust
+      store.
+    * `:verify` — `false` makes EMQX accept any certificate from the
+      backend (`verify_none`), for development. Default `true`. Only
+      for an `https://` URL.
+    * `:ssl` — map merged last into the authenticator's `ssl` settings,
+      for anything else EMQX takes there (`server_name_indication`,
+      `certfile` and `keyfile` for a backend that wants a client
+      certificate from the broker, ...). For an `https://` URL the
+      settings start as `%{enable: true, verify: "verify_peer"}`.
 
   Returns a map with atom keys that encodes to the JSON EMQX expects.
   """
@@ -178,7 +202,7 @@ defmodule AshMqtt.BrokerConfig.EMQX.Auth do
       request_timeout: Keyword.get(opts, :request_timeout, "5s")
     }
 
-    case ssl(url, Keyword.get(opts, :ssl, %{})) do
+    case ssl(url, opts) do
       nil -> base
       ssl -> Map.put(base, :ssl, ssl)
     end
@@ -230,14 +254,49 @@ defmodule AshMqtt.BrokerConfig.EMQX.Auth do
     raise ArgumentError, ":headers must be a map, got: #{inspect(other)}"
   end
 
-  defp ssl(url, extra) when is_map(extra) do
-    https? = String.starts_with?(url, "https://")
+  defp ssl(url, opts) do
+    https? = URI.parse(url).scheme == "https"
+    extra = ssl_map!(Keyword.get(opts, :ssl, %{}))
+    cacertfile = cacertfile!(Keyword.get(opts, :cacertfile))
+    verify = verify!(Keyword.get(opts, :verify, true))
 
     cond do
-      https? -> Map.merge(%{enable: true, verify: "verify_peer"}, extra)
-      map_size(extra) > 0 -> extra
-      true -> nil
+      https? ->
+        %{enable: true, verify: if(verify, do: "verify_peer", else: "verify_none")}
+        |> Map.merge(if cacertfile, do: %{cacertfile: cacertfile}, else: %{})
+        |> Map.merge(extra)
+
+      cacertfile != nil or verify == false ->
+        raise ArgumentError,
+              ":cacertfile and :verify are for an https:// :url, and #{inspect(url)} is not one: " <>
+                "the request would go out unencrypted and unverified"
+
+      map_size(extra) > 0 ->
+        extra
+
+      true ->
+        nil
     end
+  end
+
+  defp ssl_map!(extra) when is_map(extra), do: extra
+
+  defp ssl_map!(other) do
+    raise ArgumentError, ":ssl must be a map, got: #{inspect(other)}"
+  end
+
+  defp cacertfile!(nil), do: nil
+  defp cacertfile!(path) when is_binary(path) and path != "", do: path
+
+  defp cacertfile!(other) do
+    raise ArgumentError,
+          ":cacertfile must be a path on the broker's disk, got: #{inspect(other)}"
+  end
+
+  defp verify!(verify) when is_boolean(verify), do: verify
+
+  defp verify!(other) do
+    raise ArgumentError, ":verify must be true or false, got: #{inspect(other)}"
   end
 
   @doc """
@@ -265,7 +324,9 @@ defmodule AshMqtt.BrokerConfig.EMQX.Auth do
   (HTTP authenticator first, then the built-in database for backend
   users) and the TLS listener that requires a client certificate.
 
-  Takes the options of `authenticator/1`, plus:
+  Takes the options of `authenticator/1` (its `:cacertfile` is the CA
+  of the backend's https certificate; the CA of the device certificates
+  goes into `:listener`), plus:
 
     * `:listener` — keyword list for the listener: `:name` (default
       `"default"`, the listener EMQX ships on port 8883), `:bind`

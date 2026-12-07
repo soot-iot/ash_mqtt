@@ -8,7 +8,10 @@ if AshMqtt.Test.BrokerEnv.broker_name() == :emqx do
     from the test CA (`AshMqtt.Test.Pki`, the settings
     `AshMqtt.BrokerConfig.EMQX.Auth` renders). The suite installs the
     HTTP authenticator with `mix ash_mqtt.push.emqx_auth`, pointing at
-    `AshMqtt.Test.AuthStub`, which plays the backend's endpoint.
+    `AshMqtt.Test.AuthStub`, which plays the backend's endpoint. The
+    stub serves HTTPS with a certificate from the test CA, and the
+    broker verifies it against that CA (`--auth-cacertfile`): the
+    request with the shared secret never travels in the clear.
     Devices have certificates with the subject
     `/O=<tenant_id>/CN=<device_id>` and connect with username = tenant
     and client id = device id.
@@ -32,10 +35,12 @@ if AshMqtt.Test.BrokerEnv.broker_name() == :emqx do
       BrokerEnv.await_broker!(endpoint)
       BrokerEnv.provision!(endpoint)
 
-      {:ok, stub} = GenServer.start(AuthStub, secret: @secret)
-      BrokerEnv.push_emqx_authenticator!(endpoint, AuthStub.port(stub), @secret)
-
       certs = Path.join(System.tmp_dir!(), "ash_mqtt_certs_" <> BrokerEnv.rand_hex())
+
+      # The endpoint's certificate names the host the broker calls.
+      tls = Pki.issue_server!(certs, [BrokerEnv.auth_stub_host(), "localhost", "127.0.0.1"])
+      {:ok, stub} = GenServer.start(AuthStub, secret: @secret, tls: tls)
+      BrokerEnv.push_emqx_authenticator!(endpoint, AuthStub.port(stub), @secret)
 
       on_exit(fn ->
         # The other suites use the same broker with passwords only.
@@ -248,12 +253,84 @@ if AshMqtt.Test.BrokerEnv.broker_name() == :emqx do
         # What the broker would get with a wrong secret: a 401, which it
         # treats like any failure.
         {:ok, _} = Application.ensure_all_started(:inets)
-        url = ~c"http://127.0.0.1:#{AuthStub.port(ctx.stub)}/mqtt/auth"
+        url = ~c"https://127.0.0.1:#{AuthStub.port(ctx.stub)}/mqtt/auth"
         body = Jason.encode!(%{clientid: ctx.d1, username: "acme", cert_common_name: ctx.d1})
 
+        ssl = [
+          verify: :verify_peer,
+          cacertfile: String.to_charlist(Pki.cacertfile())
+        ]
+
         assert {:ok, {{_, 401, _}, _, _}} =
-                 :httpc.request(:post, {url, [], ~c"application/json", body}, [], [])
+                 :httpc.request(:post, {url, [], ~c"application/json", body}, [ssl: ssl], [])
       end
+    end
+
+    describe "the https connection from the broker to the endpoint" do
+      # Each test points the broker at another endpoint that lets every
+      # client in, so a refused device proves the broker did not accept
+      # the endpoint.
+      defp other_endpoint!(ctx, tls, push_args) do
+        {:ok, other} = GenServer.start(AuthStub, secret: @secret, tls: tls)
+        AuthStub.set_mode(other, :allow_all)
+        BrokerEnv.push_emqx_authenticator!(ctx.endpoint, AuthStub.port(other), @secret, push_args)
+
+        on_exit(fn ->
+          BrokerEnv.push_emqx_authenticator!(ctx.endpoint, AuthStub.port(ctx.stub), @secret)
+          GenServer.stop(other)
+        end)
+
+        other
+      end
+
+      defp hosts, do: [BrokerEnv.auth_stub_host(), "localhost", "127.0.0.1"]
+
+      test "the pushed authenticator has the CA file and verify_peer", ctx do
+        assert %{
+                 "url" => "https://" <> _,
+                 "ssl" => %{
+                   "enable" => true,
+                   "verify" => "verify_peer",
+                   "cacertfile" => cacertfile
+                 }
+               } = BrokerEnv.emqx_authenticator(ctx.endpoint)
+
+        assert cacertfile == BrokerEnv.broker_cacertfile()
+        # The suite's own endpoint was reached over that connection.
+        assert {:ok, _} = connect(ctx, ctx.cert1, username: "acme", clientid: ctx.d1)
+        assert [%{answer: {200, %{result: "allow"}}}] = request_for(ctx, ctx.d1)
+      end
+
+      test "an endpoint whose certificate the CA did not issue is not asked", ctx do
+        rogue = other_endpoint!(ctx, Pki.self_signed_server!(ctx.certs, hosts()), cacert_args())
+
+        assert {:error, reason} = connect(ctx, ctx.cert1, username: "acme", clientid: ctx.d1)
+        assert not_authorized?(reason)
+        # The handshake failed: the request, and the secret in it, was never sent.
+        assert AuthStub.requests(rogue) == []
+      end
+
+      test "an endpoint with a certificate for another host is not asked", ctx do
+        tls = Pki.issue_server!(ctx.certs, ["another-host.example.com"])
+        other = other_endpoint!(ctx, tls, cacert_args())
+
+        assert {:error, reason} = connect(ctx, ctx.cert1, username: "acme", clientid: ctx.d1)
+        assert not_authorized?(reason)
+        assert AuthStub.requests(other) == []
+      end
+
+      test "--no-auth-verify makes the broker accept any certificate", ctx do
+        rogue =
+          other_endpoint!(ctx, Pki.self_signed_server!(ctx.certs, hosts()), ["--no-auth-verify"])
+
+        assert %{"ssl" => %{"verify" => "verify_none"}} =
+                 BrokerEnv.emqx_authenticator(ctx.endpoint)
+
+        assert {:ok, _} = connect(ctx, ctx.cert1, username: "acme", clientid: ctx.d1)
+        assert [%{answer: {200, %{result: "allow"}}}] = AuthStub.requests(rogue)
+      end
+
+      defp cacert_args, do: ["--auth-cacertfile", BrokerEnv.broker_cacertfile()]
     end
 
     describe "identity: :certificate rules" do
@@ -333,6 +410,7 @@ if AshMqtt.Test.BrokerEnv.broker_name() == :emqx do
           Auth.render(
             url: BrokerEnv.auth_stub_url(port),
             secret: @secret,
+            cacertfile: BrokerEnv.broker_cacertfile(),
             listener: [
               cacertfile: "/pki/ca.pem",
               certfile: "/pki/server.pem",

@@ -9,6 +9,8 @@ defmodule Mix.Tasks.AshMqtt.Push.EmqxAuth do
 
       mix ash_mqtt.push.emqx_auth --auth-url https://backend.example.com/mqtt/auth \\
                                   --secret $BROKER_AUTH_SECRET \\
+                                  [--auth-cacertfile /etc/emqx/certs/backend-ca.pem] \\
+                                  [--no-auth-verify] \\
                                   --url http://localhost:18083 \\
                                   --api-key $EMQX_API_KEY \\
                                   --api-secret $EMQX_API_SECRET \\
@@ -17,6 +19,13 @@ defmodule Mix.Tasks.AshMqtt.Push.EmqxAuth do
   Arguments win over the environment variables `EMQX_AUTH_URL`,
   `EMQX_AUTH_SECRET`, `EMQX_API_URL`, `EMQX_API_KEY` and
   `EMQX_API_SECRET`. The API URL defaults to `http://localhost:18083`.
+
+  The auth URL should be `https://` in production: the request carries
+  the secret. For an https URL EMQX verifies the backend's certificate;
+  `--auth-cacertfile` is the path, **on the broker's disk**, of the CA
+  certificate to verify it with (without it EMQX uses the operating
+  system's trust store), and `--no-auth-verify` turns the verification
+  off (development only).
 
   `--dry-run` prints the requests (with header values redacted) without
   contacting the broker. The task exits non-zero with the broker's
@@ -36,6 +45,8 @@ defmodule Mix.Tasks.AshMqtt.Push.EmqxAuth do
   @switches [
     auth_url: :string,
     secret: :string,
+    auth_cacertfile: :string,
+    auth_verify: :boolean,
     url: :string,
     api_key: :string,
     api_secret: :string,

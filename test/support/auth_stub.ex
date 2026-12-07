@@ -1,6 +1,6 @@
 defmodule AshMqtt.Test.AuthStub do
   @moduledoc """
-  A small HTTP server that stands in for the backend's broker
+  A small HTTP or HTTPS server that stands in for the backend's broker
   authentication endpoint in the mTLS integration tests. It implements
   the contract described in `AshMqtt.BrokerConfig.EMQX.Auth`:
 
@@ -24,9 +24,13 @@ defmodule AshMqtt.Test.AuthStub do
 
   defstruct [:listen, :port, :secret, :acceptor, devices: %{}, requests: [], mode: :contract]
 
+  @listen_opts [:binary, active: false, reuseaddr: true, packet: :raw, backlog: 64]
+
   @doc """
   Start the server on a free port of all interfaces (the broker reaches
-  it from inside its container). Options: `:secret` (required).
+  it from inside its container). Options: `:secret` (required) and
+  `:tls`, a map with the `:certfile` and `:keyfile` to serve HTTPS
+  with (see `AshMqtt.Test.Pki.issue_server!/3`); plain HTTP without.
   """
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
@@ -56,10 +60,27 @@ defmodule AshMqtt.Test.AuthStub do
   def init(opts) do
     secret = Keyword.fetch!(opts, :secret)
 
-    {:ok, listen} =
-      :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true, packet: :raw, backlog: 64])
+    {listen, port} =
+      case Keyword.get(opts, :tls) do
+        nil ->
+          {:ok, socket} = :gen_tcp.listen(0, @listen_opts)
+          {:ok, port} = :inet.port(socket)
+          {{:gen_tcp, socket}, port}
 
-    {:ok, port} = :inet.port(listen)
+        %{certfile: certfile, keyfile: keyfile} ->
+          {:ok, _} = Application.ensure_all_started(:ssl)
+
+          {:ok, socket} =
+            :ssl.listen(
+              0,
+              @listen_opts ++
+                [certfile: String.to_charlist(certfile), keyfile: String.to_charlist(keyfile)]
+            )
+
+          {:ok, {_address, port}} = :ssl.sockname(socket)
+          {{:ssl, socket}, port}
+      end
+
     server = self()
     acceptor = spawn_link(fn -> accept_loop(listen, server) end)
     {:ok, %__MODULE__{listen: listen, port: port, secret: secret, acceptor: acceptor}}
@@ -106,15 +127,36 @@ defmodule AshMqtt.Test.AuthStub do
 
   # ─── HTTP/1.1, just enough for EMQX's client ────────────────────────────
 
-  defp accept_loop(listen, server) do
+  defp accept_loop({:gen_tcp, listen}, server) do
     case :gen_tcp.accept(listen) do
       {:ok, socket} ->
-        pid = spawn(fn -> serve(socket, server, "") end)
+        pid = spawn(fn -> serve({:gen_tcp, socket}, server, "") end)
         _ = :gen_tcp.controlling_process(socket, pid)
-        accept_loop(listen, server)
+        accept_loop({:gen_tcp, listen}, server)
 
       {:error, _} ->
         :ok
+    end
+  end
+
+  defp accept_loop({:ssl, listen}, server) do
+    case :ssl.transport_accept(listen) do
+      {:ok, socket} ->
+        pid = spawn(fn -> handshake(socket, server) end)
+        _ = :ssl.controlling_process(socket, pid)
+        accept_loop({:ssl, listen}, server)
+
+      {:error, _} ->
+        :ok
+    end
+  end
+
+  # A client that does not trust the certificate ends the handshake;
+  # no request is ever read from it.
+  defp handshake(socket, server) do
+    case :ssl.handshake(socket, 10_000) do
+      {:ok, socket} -> serve({:ssl, socket}, server, "")
+      {:error, _} -> :ok
     end
   end
 
@@ -123,15 +165,18 @@ defmodule AshMqtt.Test.AuthStub do
     case read_request(socket, buffer) do
       {:ok, request, rest} ->
         {status, body} = GenServer.call(server, {:request, request})
-        :ok = :gen_tcp.send(socket, response(status, body))
+        :ok = send_data(socket, response(status, body))
         serve(socket, server, rest)
 
       :closed ->
-        :gen_tcp.close(socket)
+        close(socket)
     end
   catch
-    :exit, _ -> :gen_tcp.close(socket)
+    :exit, _ -> close(socket)
   end
+
+  defp send_data({transport, socket}, data), do: transport.send(socket, data)
+  defp close({transport, socket}), do: transport.close(socket)
 
   defp read_request(socket, buffer) do
     case String.split(buffer, "\r\n\r\n", parts: 2) do
@@ -172,8 +217,8 @@ defmodule AshMqtt.Test.AuthStub do
     with {:ok, more} <- recv(socket), do: read_body(socket, buffer <> more, length)
   end
 
-  defp recv(socket) do
-    case :gen_tcp.recv(socket, 0, 60_000) do
+  defp recv({transport, socket}) do
+    case transport.recv(socket, 0, 60_000) do
       {:ok, data} -> {:ok, data}
       {:error, _} -> :closed
     end

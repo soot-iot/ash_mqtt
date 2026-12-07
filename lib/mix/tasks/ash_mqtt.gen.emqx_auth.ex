@@ -10,6 +10,8 @@ defmodule Mix.Tasks.AshMqtt.Gen.EmqxAuth do
 
       mix ash_mqtt.gen.emqx_auth --auth-url https://backend.example.com/mqtt/auth \\
                                  --secret $BROKER_AUTH_SECRET \\
+                                 [--auth-cacertfile /etc/emqx/certs/backend-ca.pem] \\
+                                 [--no-auth-verify] \\
                                  [--out priv/broker/emqx_auth.hocon] \\
                                  [--cacertfile /etc/emqx/certs/device-ca.pem] \\
                                  [--certfile /etc/emqx/certs/server.pem] \\
@@ -20,6 +22,15 @@ defmodule Mix.Tasks.AshMqtt.Gen.EmqxAuth do
   `--auth-url` and `--secret` default to the environment variables
   `EMQX_AUTH_URL` and `EMQX_AUTH_SECRET`. The secret is sent as
   `authorization: Bearer <secret>` and **is written into the file**.
+  The auth URL should be `https://` in production: the request carries
+  the secret. For an https URL EMQX verifies the backend's certificate;
+  `--auth-cacertfile` is the path, on the broker's disk, of the CA
+  certificate to verify it with (without it EMQX uses the operating
+  system's trust store), and `--no-auth-verify` turns the verification
+  off (development only). `--cacertfile`, `--certfile` and `--keyfile`
+  are the listener's: the CA of the device certificates and the
+  broker's own certificate.
+
   `--out` defaults to `emqx_auth.hocon` inside the directory configured
   as `config :ash_mqtt, broker_config_dir: ...`.
 
@@ -37,6 +48,8 @@ defmodule Mix.Tasks.AshMqtt.Gen.EmqxAuth do
     out: :string,
     auth_url: :string,
     secret: :string,
+    auth_cacertfile: :string,
+    auth_verify: :boolean,
     cacertfile: :string,
     certfile: :string,
     keyfile: :string,
@@ -81,7 +94,9 @@ defmodule Mix.Tasks.AshMqtt.Gen.EmqxAuth do
       opts[:secret] || System.get_env("EMQX_AUTH_SECRET") ||
         Mix.raise("missing --secret (or EMQX_AUTH_SECRET env)")
 
-    [url: url, secret: secret]
+    [url: url, secret: secret] ++
+      if(opts[:auth_cacertfile], do: [cacertfile: opts[:auth_cacertfile]], else: []) ++
+      if(opts[:auth_verify] == false, do: [verify: false], else: [])
   end
 
   defp default_out do

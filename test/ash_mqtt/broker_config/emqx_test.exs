@@ -366,6 +366,75 @@ defmodule AshMqtt.BrokerConfig.EMQXTest do
       refute Map.has_key?(Auth.authenticator(url: "http://backend/x"), :ssl)
     end
 
+    test "authenticator/1 verifies an https backend, with the CA file when one is given" do
+      assert Auth.authenticator(url: "https://backend/x").ssl ==
+               %{enable: true, verify: "verify_peer"}
+
+      assert Auth.authenticator(url: "https://backend/x", cacertfile: "/certs/backend-ca.pem").ssl ==
+               %{enable: true, verify: "verify_peer", cacertfile: "/certs/backend-ca.pem"}
+
+      assert Auth.authenticator(url: "HTTPS://backend/x").ssl.verify == "verify_peer"
+
+      assert Auth.authenticator(url: "https://backend/x", verify: false).ssl ==
+               %{enable: true, verify: "verify_none"}
+
+      # :ssl is merged last.
+      assert Auth.authenticator(
+               url: "https://backend/x",
+               cacertfile: "/a.pem",
+               ssl: %{cacertfile: "/b.pem", server_name_indication: "backend.internal"}
+             ).ssl == %{
+               enable: true,
+               verify: "verify_peer",
+               cacertfile: "/b.pem",
+               server_name_indication: "backend.internal"
+             }
+    end
+
+    test "authenticator/1 refuses TLS options for a plain http URL and malformed ones" do
+      assert_raise ArgumentError, ~r/https/, fn ->
+        Auth.authenticator(url: "http://backend/x", cacertfile: "/certs/backend-ca.pem")
+      end
+
+      assert_raise ArgumentError, ~r/https/, fn ->
+        Auth.authenticator(url: "http://backend/x", verify: false)
+      end
+
+      assert_raise ArgumentError, ~r/:cacertfile/, fn ->
+        Auth.authenticator(url: "https://backend/x", cacertfile: "")
+      end
+
+      assert_raise ArgumentError, ~r/:verify/, fn ->
+        Auth.authenticator(url: "https://backend/x", verify: :verify_none)
+      end
+
+      assert_raise ArgumentError, ~r/:ssl/, fn ->
+        Auth.authenticator(url: "https://backend/x", ssl: [cacertfile: "/x"])
+      end
+    end
+
+    test "render/1 keeps the backend's CA and the device CA apart" do
+      out =
+        Auth.render(
+          url: "https://backend/x",
+          cacertfile: "/certs/backend-ca.pem",
+          listener: [cacertfile: "/certs/device-ca.pem"]
+        )
+
+      assert out =~ """
+                 ssl {
+                   enable = true
+                   cacertfile = "/certs/backend-ca.pem"
+                   verify = "verify_peer"
+                 }
+             """
+
+      assert out =~ """
+               ssl_options {
+                 cacertfile = "/certs/device-ca.pem"
+             """
+    end
+
     test "authenticator/1 refuses a missing or odd URL and secrets with line breaks" do
       assert_raise ArgumentError, ~r/:url/, fn -> Auth.authenticator([]) end
       assert_raise ArgumentError, ~r/:url/, fn -> Auth.authenticator(url: "backend/auth") end

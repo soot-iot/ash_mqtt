@@ -33,6 +33,19 @@ the project adheres to semantic versioning.
     now state that the default rules do not isolate the devices of one
     tenant from each other (the client id is never authenticated).
 
+- `mix ash_mqtt.gen.emqx_auth` and `mix ash_mqtt.push.emqx_auth` take
+  `--auth-cacertfile <path on the broker>`: the CA EMQX verifies an
+  `https://` auth URL with (`cacertfile:` in
+  `AshMqtt.BrokerConfig.EMQX.Auth.authenticator/1`). Until now the
+  tasks had no way to name it, which pushed integrators with a private
+  CA to plain HTTP for a request that carries the shared secret.
+  Verification (`verify_peer`) is on for every https URL;
+  `--no-auth-verify` / `verify: false` turns it off for development.
+  Either option with an `http://` URL is an error. The auth URL should
+  be https in production; the EMQX integration suite now runs with the
+  endpoint behind TLS and checks that EMQX 5.10 and 6.3 refuse an
+  endpoint whose certificate is from another CA or for another host.
+
 ### Changed
 - The header of the generated Mosquitto ACL file has an added comment
   block on device identity (files rendered before differ in that).

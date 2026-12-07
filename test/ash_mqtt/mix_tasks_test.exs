@@ -249,6 +249,44 @@ defmodule AshMqtt.MixTasksTest do
       assert body =~ "fail_if_no_peer_cert = true"
     end
 
+    test "--auth-cacertfile is the CA of the https auth URL, apart from the listener's" do
+      out = Path.join(@tmp, "emqx_auth.hocon")
+      args = ["--out", out, "--auth-url", "https://backend.example.com/broker/auth"]
+      args = args ++ ["--secret", "s3cret", "--cacertfile", "/certs/device-ca.pem"]
+
+      Mix.Tasks.AshMqtt.Gen.EmqxAuth.run(args)
+      body = File.read!(out)
+      # Verification is on for https without any flag.
+      assert body =~ ~s(ssl {\n      enable = true\n      verify = "verify_peer"\n    })
+      refute body =~ "backend-ca.pem"
+
+      Mix.Tasks.AshMqtt.Gen.EmqxAuth.run(args ++ ["--auth-cacertfile", "/certs/backend-ca.pem"])
+      body = File.read!(out)
+
+      assert body =~
+               ~s(ssl {\n      enable = true\n      cacertfile = "/certs/backend-ca.pem"\n      verify = "verify_peer"\n)
+
+      assert body =~ ~s(ssl_options {\n    cacertfile = "/certs/device-ca.pem")
+
+      Mix.Tasks.AshMqtt.Gen.EmqxAuth.run(args ++ ["--no-auth-verify"])
+
+      assert File.read!(out) =~
+               ~s(ssl {\n      enable = true\n      verify = "verify_none"\n    })
+
+      assert_raise Mix.Error, ~r/https/, fn ->
+        Mix.Tasks.AshMqtt.Gen.EmqxAuth.run([
+          "--out",
+          out,
+          "--auth-url",
+          "http://backend/broker/auth",
+          "--secret",
+          "s",
+          "--auth-cacertfile",
+          "/certs/backend-ca.pem"
+        ])
+      end
+    end
+
     test "--no-listener leaves the listener out; URL and secret are required" do
       out = Path.join(@tmp, "emqx_auth.hocon")
 
@@ -301,6 +339,35 @@ defmodule AshMqtt.MixTasksTest do
       assert message =~ "PUT /api/v5/authentication/password_based%3Ahttp/position/front"
       assert message =~ ~s("cert_common_name":"${cert_common_name}")
       refute message =~ "s3cret-value"
+    end
+
+    test "--auth-cacertfile and --no-auth-verify reach the authenticator" do
+      args = ["--auth-url", "https://backend/broker/auth", "--secret", "s", "--dry-run"]
+
+      Mix.Tasks.AshMqtt.Push.EmqxAuth.run(args)
+      assert_received {:mix_shell, :info, [message]}
+      assert message =~ ~s("verify":"verify_peer")
+      refute message =~ "cacertfile"
+
+      Mix.Tasks.AshMqtt.Push.EmqxAuth.run(args ++ ["--auth-cacertfile", "/certs/backend-ca.pem"])
+      assert_received {:mix_shell, :info, [message]}
+      assert message =~ ~s("cacertfile":"/certs/backend-ca.pem")
+      assert message =~ ~s("verify":"verify_peer")
+
+      Mix.Tasks.AshMqtt.Push.EmqxAuth.run(args ++ ["--no-auth-verify"])
+      assert_received {:mix_shell, :info, [message]}
+      assert message =~ ~s("verify":"verify_none")
+
+      assert_raise Mix.Error, ~r/https/, fn ->
+        Mix.Tasks.AshMqtt.Push.EmqxAuth.run([
+          "--auth-url",
+          "http://backend/broker/auth",
+          "--secret",
+          "s",
+          "--no-auth-verify",
+          "--dry-run"
+        ])
+      end
     end
 
     test "raises when API credentials are missing or the broker is unreachable" do

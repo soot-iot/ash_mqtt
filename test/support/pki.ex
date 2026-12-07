@@ -60,6 +60,46 @@ defmodule AshMqtt.Test.Pki do
   end
 
   @doc """
+  Issue a server certificate valid for `hosts` from the authority in
+  `ca_dir`, into `out_dir`: what the backend's authentication endpoint
+  serves HTTPS with. Returns the paths of the certificate and its key.
+  """
+  @spec issue_server!(String.t(), [String.t()], String.t()) ::
+          %{certfile: String.t(), keyfile: String.t()}
+  def issue_server!(out_dir, hosts, ca_dir \\ default_dir()) do
+    File.mkdir_p!(out_dir)
+    name = "server-" <> Base.encode16(:crypto.strong_rand_bytes(6), case: :lower)
+
+    issue!(ca_dir, out_dir, name, "/CN=#{hd(hosts)}", """
+    subjectAltName=#{Enum.map_join(hosts, ",", &san_entry/1)}
+    extendedKeyUsage=serverAuth
+    """)
+
+    %{certfile: Path.join(out_dir, name <> ".pem"), keyfile: Path.join(out_dir, name <> ".key")}
+  end
+
+  @doc """
+  A self-signed server certificate for `hosts` that the test authority
+  did not issue.
+  """
+  @spec self_signed_server!(String.t(), [String.t()]) ::
+          %{certfile: String.t(), keyfile: String.t()}
+  def self_signed_server!(out_dir, hosts) do
+    File.mkdir_p!(out_dir)
+    name = "rogue-server-" <> Base.encode16(:crypto.strong_rand_bytes(6), case: :lower)
+    key = Path.join(out_dir, name <> ".key")
+    pem = Path.join(out_dir, name <> ".pem")
+
+    openssl!(
+      ~w(req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 30) ++
+        ["-keyout", key, "-out", pem, "-subj", "/CN=#{hd(hosts)}"] ++
+        ["-addext", "subjectAltName=" <> Enum.map_join(hosts, ",", &san_entry/1)]
+    )
+
+    %{certfile: pem, keyfile: key}
+  end
+
+  @doc """
   Issue a client certificate for a device, into `out_dir`. Returns the
   paths of the certificate and its key.
   """

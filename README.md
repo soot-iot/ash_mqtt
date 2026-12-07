@@ -238,15 +238,30 @@ on to the built-in database. `cert_subject` arrives as
 # as configuration for emqx.conf (authentication chain + mTLS listener)
 mix ash_mqtt.gen.emqx_auth --auth-url https://backend.example.com/mqtt/auth \
                            --secret "$BROKER_AUTH_SECRET" \
+                           --auth-cacertfile /etc/emqx/certs/backend-ca.pem \
                            --cacertfile /etc/emqx/certs/device-ca.pem
 # -> priv/broker/emqx_auth.hocon
 
 # or into a running broker (creates/replaces the authenticator, moves it to the front)
 mix ash_mqtt.push.emqx_auth --auth-url https://backend.example.com/mqtt/auth \
                             --secret "$BROKER_AUTH_SECRET" \
+                            --auth-cacertfile /etc/emqx/certs/backend-ca.pem \
                             --url http://localhost:18083 \
                             --api-key "$EMQX_API_KEY" --api-secret "$EMQX_API_SECRET"
 ```
+
+**Use an `https://` auth URL in production.** The request carries the
+shared secret, and its answer decides who gets in; over plain HTTP
+anyone between broker and backend can read the one and forge the
+other. For an https URL EMQX verifies the backend's certificate and
+host name. `--auth-cacertfile` (`cacertfile:` in
+`AshMqtt.BrokerConfig.EMQX.Auth.authenticator/1`) is the path, on the
+broker's disk, of the CA certificate to verify it with; leave it out
+when the backend's certificate comes from a public CA, EMQX then uses
+the operating system's trust store. `--no-auth-verify` (`verify:
+false`) turns the verification off and is for development only.
+`--cacertfile`, `--certfile` and `--keyfile` are something else: the
+device CA and the broker's own certificate for the listener.
 
 The listener part of the snippet is what makes the certificate
 mandatory, and it cannot be pushed (the files live on the broker):
@@ -661,8 +676,10 @@ Mosquitto for devices with certificates (`mosquitto-mtls`: TLS on
 changing the fixture's declarations, re-render and
 `docker compose ... up -d --force-recreate mosquitto mosquitto-mtls`;
 for EMQX the suite pushes the rules itself. EMQX calls the suite's
-stub authentication endpoint on the host as `host.docker.internal`
-(`MQTT_AUTH_STUB_HOST` to change the name).
+stub authentication endpoint on the host over https as
+`host.docker.internal` (`MQTT_AUTH_STUB_HOST` to change the name) and
+verifies it with `/pki/ca.pem` inside the container
+(`MQTT_BROKER_CACERTFILE`).
 
 * `broker_enforcement_integration_test.exs` gets the rules generated
   from `AshMqtt.Test.Fixtures.Thing` and `ThingShadow` into the broker the way an
@@ -699,7 +716,11 @@ stub authentication endpoint on the host as `host.docker.internal`
   backend's name and password is refused at connect; so are clients
   without a certificate or with one from another CA; backend users
   still log in through the built-in database; a failing endpoint lets
-  no device in. It also checks the exact request EMQX sends, the
+  no device in. The stub serves HTTPS with a certificate from the test
+  CA and the broker verifies it (`--auth-cacertfile /pki/ca.pem`): an
+  endpoint with a certificate from elsewhere, or for another host
+  name, is never sent the request, and `--no-auth-verify` lifts that.
+  It also checks the exact request EMQX sends, the
   `identity: :certificate` rules against an authenticator that lets
   everyone in, and, with `MQTT_EMQX_CONF_LOAD_CMD` set to a command
   that feeds its standard input to `emqx ctl conf load`, that EMQX
