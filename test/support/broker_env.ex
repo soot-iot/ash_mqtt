@@ -29,6 +29,7 @@ defmodule AshMqtt.Test.BrokerEnv do
   @api_key "ash_mqtt_test"
   @api_secret "ash_mqtt_test_secret"
   @mosquitto_acl "docker/mosquitto/mosquitto.acl"
+  @mosquitto_mtls_acl "docker/mosquitto-mtls/mosquitto.acl"
 
   @doc "Password of a test user."
   @spec password(String.t()) :: String.t()
@@ -63,9 +64,11 @@ defmodule AshMqtt.Test.BrokerEnv do
       check that the file is what `mix ash_mqtt.gen.mosquitto_acl`
       renders now.
   """
-  @spec provision!(endpoint()) :: :ok
-  def provision!(%{broker: :emqx} = endpoint) do
-    api = [url: emqx_api_url(endpoint), api_key: @api_key, api_secret: @api_secret]
+  @spec provision!(endpoint(), keyword()) :: :ok
+  def provision!(endpoint, opts \\ [])
+
+  def provision!(%{broker: :emqx} = endpoint, opts) do
+    api = emqx_api(endpoint)
     await_api!(api)
 
     Enum.each(@users, fn {username, password} ->
@@ -83,50 +86,135 @@ defmodule AshMqtt.Test.BrokerEnv do
 
     dir = Path.join(System.tmp_dir!(), "ash_mqtt_it_" <> rand_hex())
     acl = Path.join(dir, "emqx_acl.conf")
-    shell = Mix.shell()
-    Mix.shell(Mix.Shell.Quiet)
+    identity = opts |> Keyword.get(:identity, :credentials) |> Atom.to_string()
 
-    try do
-      Mix.Task.rerun("ash_mqtt.gen.emqx_acl", [
-        "--out",
-        acl,
-        "--backend-user",
-        @backend | resource_args()
-      ])
+    quietly(fn ->
+      Mix.Task.rerun(
+        "ash_mqtt.gen.emqx_acl",
+        ["--out", acl, "--backend-user", @backend, "--identity", identity] ++ resource_args()
+      )
 
-      Mix.Task.rerun("ash_mqtt.push.emqx_acl", [
-        "--in",
-        acl,
-        "--url",
-        api[:url],
-        "--api-key",
-        @api_key,
-        "--api-secret",
-        @api_secret
-      ])
-    after
-      Mix.shell(shell)
-      File.rm_rf!(dir)
-    end
+      Mix.Task.rerun("ash_mqtt.push.emqx_acl", ["--in", acl | api_args(api)])
+    end)
 
+    File.rm_rf!(dir)
     :ok
   end
 
-  def provision!(%{broker: :mosquitto}) do
-    expected = BrokerConfig.Mosquitto.render(@resources, backend_users: [@backend])
+  def provision!(%{broker: :mosquitto} = endpoint, _opts) do
+    {path, render_opts, flags} =
+      if endpoint[:mtls],
+        do:
+          {@mosquitto_mtls_acl, [identity: :certificate, unenforceable: :omit],
+           "--identity certificate --omit-unenforceable "},
+        else: {@mosquitto_acl, [], ""}
 
-    case File.read(@mosquitto_acl) do
+    expected =
+      BrokerConfig.Mosquitto.render(@resources, [backend_users: [@backend]] ++ render_opts)
+
+    case File.read(path) do
       {:ok, ^expected} ->
         :ok
 
       _ ->
         raise """
-        #{@mosquitto_acl} is missing or stale. Render it and restart the broker:
+        #{path} is missing or stale. Render it and restart the brokers:
 
-            MIX_ENV=test mix ash_mqtt.gen.mosquitto_acl --out #{@mosquitto_acl} \\
+            MIX_ENV=test mix ash_mqtt.gen.mosquitto_acl --out #{path} #{flags}\\
               --backend-user #{@backend} #{Enum.join(resource_args(), " ")}
-            docker compose -f docker/docker-compose.yml up -d --force-recreate mosquitto
+            docker compose -f docker/docker-compose.yml up -d --force-recreate mosquitto mosquitto-mtls
         """
+    end
+  end
+
+  @doc """
+  Install the HTTP authenticator in EMQX with
+  `mix ash_mqtt.push.emqx_auth`, pointing at the test's stub endpoint
+  on `port` of the host.
+  """
+  @spec push_emqx_authenticator!(endpoint(), pos_integer(), String.t()) :: :ok
+  def push_emqx_authenticator!(%{broker: :emqx} = endpoint, port, secret) do
+    api = emqx_api(endpoint)
+    await_api!(api)
+
+    quietly(fn ->
+      Mix.Task.rerun(
+        "ash_mqtt.push.emqx_auth",
+        ["--auth-url", auth_stub_url(port), "--secret", secret | api_args(api)]
+      )
+    end)
+
+    :ok
+  end
+
+  @doc "The URL under which the broker reaches a port of the test's host."
+  @spec auth_stub_url(pos_integer()) :: String.t()
+  def auth_stub_url(port) do
+    host = System.get_env("MQTT_AUTH_STUB_HOST", "host.docker.internal")
+    "http://#{host}:#{port}/mqtt/auth"
+  end
+
+  @doc "Remove the HTTP authenticator again, leaving the built-in database."
+  @spec remove_emqx_authenticator!(endpoint()) :: :ok
+  def remove_emqx_authenticator!(%{broker: :emqx} = endpoint) do
+    request = %{method: :delete, path: "/api/v5/authentication/password_based%3Ahttp"}
+
+    case Api.httpc_request(request, emqx_api(endpoint)) do
+      {:ok, status, _} when status in [204, 404] -> :ok
+      other -> raise "could not remove the EMQX HTTP authenticator: #{inspect(other)}"
+    end
+  end
+
+  @doc "Ids of the authenticators in EMQX's global chain, in order."
+  @spec emqx_authenticators(endpoint()) :: [String.t()]
+  def emqx_authenticators(%{broker: :emqx} = endpoint) do
+    request = %{method: :get, path: "/api/v5/authentication"}
+    {:ok, 200, body} = Api.httpc_request(request, emqx_api(endpoint))
+    body |> Jason.decode!() |> Enum.map(& &1["id"])
+  end
+
+  @doc """
+  Load a HOCON snippet into the running EMQX with `emqx ctl conf load`,
+  if the environment says how: `MQTT_EMQX_CONF_LOAD_CMD` is a shell
+  command that reads the snippet on standard input (see README).
+  Returns `:skip` when it is not set.
+  """
+  @spec emqx_conf_load!(String.t()) :: :ok | :skip
+  def emqx_conf_load!(hocon) do
+    case System.get_env("MQTT_EMQX_CONF_LOAD_CMD") do
+      cmd when cmd in [nil, ""] ->
+        :skip
+
+      cmd ->
+        path = Path.join(System.tmp_dir!(), "ash_mqtt_conf_" <> rand_hex() <> ".hocon")
+        File.write!(path, hocon)
+
+        try do
+          {output, status} = System.shell("#{cmd} < #{path}", stderr_to_stdout: true)
+          if status != 0, do: raise("#{cmd} failed (#{status}): #{output}")
+          :ok
+        after
+          File.rm(path)
+        end
+    end
+  end
+
+  defp emqx_api(endpoint) do
+    [url: emqx_api_url(endpoint), api_key: @api_key, api_secret: @api_secret]
+  end
+
+  defp api_args(api) do
+    ["--url", api[:url], "--api-key", @api_key, "--api-secret", @api_secret]
+  end
+
+  defp quietly(fun) do
+    shell = Mix.shell()
+    Mix.shell(Mix.Shell.Quiet)
+
+    try do
+      fun.()
+    after
+      Mix.shell(shell)
     end
   end
 
@@ -155,7 +243,17 @@ defmodule AshMqtt.Test.BrokerEnv do
   @default_emqx_port 1883
   @default_mosquitto_port 1884
 
-  @type endpoint :: %{broker: :emqx | :mosquitto, host: String.t(), port: pos_integer()}
+  @default_emqx_tls_port 8883
+  @default_mosquitto_tls_port 8884
+  @default_mosquitto_mtls_backend_port 1885
+
+  @type endpoint :: %{
+          required(:broker) => :emqx | :mosquitto,
+          required(:host) => String.t(),
+          required(:port) => pos_integer(),
+          optional(:mtls) => true,
+          optional(:tls_port) => pos_integer()
+        }
 
   @spec endpoint() :: endpoint()
   def endpoint do
@@ -163,6 +261,65 @@ defmodule AshMqtt.Test.BrokerEnv do
     host = System.get_env("MQTT_HOST", @default_host)
     port = port_for(broker)
     %{broker: broker, host: host, port: port}
+  end
+
+  @doc """
+  The broker devices with a client certificate connect to: `:tls_port`
+  is the listener that requires the certificate, `:port` the plain
+  listener of the same broker for the backend user. For EMQX that is
+  the same broker as `endpoint/0`; for Mosquitto it is the
+  `mosquitto-mtls` service.
+  """
+  @spec mtls_endpoint() :: endpoint()
+  def mtls_endpoint do
+    host = System.get_env("MQTT_HOST", @default_host)
+
+    case broker_name() do
+      :emqx ->
+        %{
+          broker: :emqx,
+          host: host,
+          mtls: true,
+          port: port_for(:emqx),
+          tls_port: env_int("MQTT_EMQX_TLS_PORT", @default_emqx_tls_port)
+        }
+
+      :mosquitto ->
+        %{
+          broker: :mosquitto,
+          host: host,
+          mtls: true,
+          port: env_int("MQTT_MOSQUITTO_MTLS_BACKEND_PORT", @default_mosquitto_mtls_backend_port),
+          tls_port: env_int("MQTT_MOSQUITTO_TLS_PORT", @default_mosquitto_tls_port)
+        }
+    end
+  end
+
+  @doc """
+  emqtt connect options for a device on the listener that requires a
+  client certificate. `identity` is `nil` for a client without one, or
+  the `%{certfile:, keyfile:}` of `AshMqtt.Test.Pki.issue_device!/3`.
+  `claims` are the `:username`, `:password` and `:clientid` the client
+  puts into its CONNECT packet.
+  """
+  @spec tls_connect_opts(endpoint(), map() | nil, keyword()) :: keyword()
+  def tls_connect_opts(endpoint, identity, claims) do
+    ssl_opts =
+      [
+        cacertfile: AshMqtt.Test.Pki.cacertfile(),
+        verify: :verify_peer,
+        server_name_indication: String.to_charlist(endpoint.host),
+        customize_hostname_check: [match_fun: :public_key.pkix_verify_hostname_match_fun(:https)]
+      ] ++ if(identity, do: [certfile: identity.certfile, keyfile: identity.keyfile], else: [])
+
+    [
+      host: String.to_charlist(endpoint.host),
+      port: endpoint.tls_port,
+      ssl: true,
+      ssl_opts: ssl_opts,
+      clean_start: true,
+      keepalive: 30
+    ] ++ claims
   end
 
   @spec broker_name() :: :emqx | :mosquitto
@@ -198,6 +355,7 @@ defmodule AshMqtt.Test.BrokerEnv do
   """
   @spec await_broker!(endpoint(), pos_integer()) :: :ok
   def await_broker!(%{host: host, port: port}, deadline_ms \\ 30_000) do
+    # (for an mTLS endpoint this is the backend's plain listener)
     deadline = System.monotonic_time(:millisecond) + deadline_ms
     do_wait(host, port, deadline)
   end

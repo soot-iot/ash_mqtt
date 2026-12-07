@@ -22,3 +22,7 @@ erl_crash.dump
 
 # ACL rendered for the integration-test Mosquitto
 /docker/mosquitto/mosquitto.acl
+/docker/mosquitto-mtls/mosquitto.acl
+
+# Throwaway PKI of the integration-test brokers
+/docker/pki/

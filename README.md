@@ -180,10 +180,11 @@ only its own commands and can answer only for itself;
 `acl: :tenant_isolated` on a command opens it to the whole tenant.
 Publishing commands and reading replies is left to the backend users.
 
-The rules compare topics against the username and client id; making
-sure a client cannot pick someone else's is the job of the broker's
-authentication (for example mutual TLS with the certificate identity
-as username, and the client id tied to it). The backend that serves
+The rules compare topics against the username and client id, and both
+are values the client writes into its CONNECT packet. They isolate
+devices only when the broker's authentication refuses a client that
+claims someone else's; see "Devices with client certificates" below for
+what each broker can and cannot do there. The backend that serves
 actions and consumes device traffic needs access across tenants: name
 its username with `backend_users:` / `--backend-user`, or make it a
 superuser in the broker.
@@ -199,6 +200,146 @@ user backend / topic readwrite #                      {allow, {username, "backen
 (acl_file denies the rest)                            {deny, all}.
 ```
 
+## Devices with client certificates
+
+A TLS client certificate proves which device connects. Neither broker
+compares it with the username and client id in the CONNECT packet on
+its own, so with mutual TLS alone **every device with a valid
+certificate can connect as any other device of any tenant**. The
+design this library generates configuration for:
+
+* device certificates have the subject `/O=<tenant_id>/CN=<device_id>`;
+* devices connect with username = tenant id and client id = device id,
+  to a listener that requires a client certificate;
+* backend users connect to another listener with a password.
+
+### EMQX: the backend decides at connect
+
+`AshMqtt.BrokerConfig.EMQX.Auth` generates an HTTP authenticator
+(`mechanism = password_based`, `backend = http`) that sits in front of
+the built-in database authenticator. For every CONNECT, EMQX posts
+
+```json
+{"clientid": "${clientid}", "username": "${username}",
+ "cert_common_name": "${cert_common_name}", "cert_subject": "${cert_subject}",
+ "peerhost": "${peerhost}"}
+```
+
+to your backend with an `authorization: Bearer <secret>` header, and
+the backend answers `200` with `{"result": "allow", "is_superuser": false}`
+only when the common name equals the client id, names a device that
+may connect, and the username is that device's tenant;
+`{"result": "deny"}` otherwise; `{"result": "ignore"}` when the request
+has no certificate fields (empty strings), which sends backend users
+on to the built-in database. `cert_subject` arrives as
+`CN=<device_id>,O=<tenant_id>`.
+
+```sh
+# as configuration for emqx.conf (authentication chain + mTLS listener)
+mix ash_mqtt.gen.emqx_auth --auth-url https://backend.example.com/mqtt/auth \
+                           --secret "$BROKER_AUTH_SECRET" \
+                           --cacertfile /etc/emqx/certs/device-ca.pem
+# -> priv/broker/emqx_auth.hocon
+
+# or into a running broker (creates/replaces the authenticator, moves it to the front)
+mix ash_mqtt.push.emqx_auth --auth-url https://backend.example.com/mqtt/auth \
+                            --secret "$BROKER_AUTH_SECRET" \
+                            --url http://localhost:18083 \
+                            --api-key "$EMQX_API_KEY" --api-secret "$EMQX_API_SECRET"
+```
+
+The listener part of the snippet is what makes the certificate
+mandatory, and it cannot be pushed (the files live on the broker):
+
+```hocon
+listeners.ssl.default {
+  bind = "0.0.0.0:8883"
+  ssl_options {
+    cacertfile = "/etc/emqx/certs/device-ca.pem"
+    certfile = "/etc/emqx/certs/server.pem"
+    keyfile = "/etc/emqx/certs/server.key"
+    verify = "verify_peer"
+    fail_if_no_peer_cert = true
+  }
+}
+```
+
+Things to know (all in the `AshMqtt.BrokerConfig.EMQX.Auth` docs):
+
+* EMQX treats a failed request (status other than 200/204, timeout,
+  backend down) as `ignore`. Devices are then refused as long as no
+  later authenticator accepts them: do not create built-in database
+  users named like tenants. A `204` counts as `allow`; the endpoint
+  must not answer `204`.
+* Every listener devices can reach must require a certificate. On a
+  plain listener the endpoint sees no certificate and answers `ignore`.
+* `emqx ctl conf load` merges the snippet into a running broker and
+  leaves authenticators that were already there in front; run the push
+  afterwards. Read from `emqx.conf` at boot, the order is the snippet's.
+* The shared secret is stored in EMQX's configuration and readable
+  through its API.
+
+As a second line, `identity: :certificate` (`--identity certificate`)
+makes the EMQX rules take the device id from the certificate instead
+of the client id:
+
+```
+{allow, all, publish, ["tenants/${username}/devices/${cert_common_name}/telemetry"]}.
+```
+
+A device then reaches only the `:device_owned` topics of the device
+its certificate names even if the authenticator is missing or lets
+everyone in, and a client without a certificate matches none of these
+rules. The tenant is still the username, which only the authenticator
+vouches for. (EMQX documents `${clientid}`, `${username}` and
+`${client_attrs.NAME}` for rule topics; `${cert_common_name}` works in
+5.10 and 6.3 and the integration suite checks it on both.)
+
+### Mosquitto: device isolation only, no tenant
+
+Mosquitto has no hook to ask a backend without a third-party plugin,
+and no setting that ties the client id to anything. What it does:
+
+| listener setup | username (`%u`) | client id (`%c`) |
+|---|---|---|
+| password file | authenticated | chosen by the client |
+| `require_certificate true` | chosen by the client | chosen by the client |
+| `require_certificate true` + `use_subject_as_username true` | the whole subject, `CN=<device_id>,O=<tenant_id>` | chosen by the client |
+| `require_certificate true` + `use_identity_as_username true` | the certificate's common name = device id | chosen by the client |
+
+So the default rules (`%u` = tenant, `%c` = device) separate tenants
+under password authentication and **never isolate the devices of one
+tenant from each other**; with certificates and nothing else they
+isolate nothing. The generated file says so in its header.
+
+For devices with certificates, render with `identity: :certificate`
+(`mix ash_mqtt.gen.mosquitto_acl --identity certificate`) and run the
+device listener with `require_certificate true` and
+`use_identity_as_username true`. The rules then bind `:device_id` to
+the username, which is the certificate's common name:
+
+```
+pattern write tenants/+/devices/%u/telemetry
+```
+
+* Enforced: a device reaches only topics carrying its own device id,
+  whatever client id and username it sends (device ids must be unique
+  across tenants).
+* Not enforced: the tenant. A device can use its own device id under
+  another tenant's name (`tenants/<other>/devices/<own id>/…`); the
+  backend must take the tenant from the device id, not from the topic.
+* Not expressible: rules that bind the tenant without the device
+  (`:tenant_isolated`, the owner side of a public topic without
+  `:device_id`). The generator **refuses** to render them; with
+  `unenforceable: :omit` (`--omit-unenforceable`) it leaves them out,
+  which denies devices those topics.
+* A device can still take over another device's session by using its
+  client id (the other one is disconnected); it gains no access by it.
+* The device CA must never issue a certificate whose common name is a
+  backend username.
+
+Use EMQX when tenant-wide topics or a connect-time check are needed.
+
 ## Mix tasks
 
 ```sh
@@ -213,6 +354,10 @@ mix ash_mqtt.gen.emqx_acl --resource MyApp.Device --backend-user backend
 mix ash_mqtt.push.emqx_acl --url http://localhost:18083 \
                            --api-key "$EMQX_API_KEY" --api-secret "$EMQX_API_SECRET"
 ```
+
+`mix ash_mqtt.gen.emqx_auth` and `mix ash_mqtt.push.emqx_auth` are
+described under "Devices with client certificates"; both `gen.*_acl`
+tasks take `--identity certificate`.
 
 `--out` overrides the output path, which otherwise is `mosquitto.acl` /
 `emqx_acl.conf` inside the directory set by
@@ -484,9 +629,18 @@ authentication and deny by default. It is tagged `:integration` and
 excluded from plain `mix test`.
 
 ```sh
-# Mosquitto loads its ACL file at start, so render it first.
+# The brokers' TLS listeners need a CA and a server certificate
+# (docker/pki, made with the openssl command line tool).
+MIX_ENV=test mix run --no-start -e 'AshMqtt.Test.Pki.write!()'
+
+# Mosquitto loads its ACL file at start, so render them first.
 MIX_ENV=test mix ash_mqtt.gen.mosquitto_acl \
   --out docker/mosquitto/mosquitto.acl --backend-user backend \
+  --resource AshMqtt.Test.Fixtures.Thing \
+  --resource AshMqtt.Test.Fixtures.ThingShadow
+MIX_ENV=test mix ash_mqtt.gen.mosquitto_acl \
+  --out docker/mosquitto-mtls/mosquitto.acl --backend-user backend \
+  --identity certificate --omit-unenforceable \
   --resource AshMqtt.Test.Fixtures.Thing \
   --resource AshMqtt.Test.Fixtures.ThingShadow
 
@@ -496,13 +650,19 @@ MQTT_BROKER=emqx       mix test --only integration
 MQTT_BROKER=mosquitto  mix test --only integration
 ```
 
-The compose file runs `emqx/emqx:6.3.3` (MQTT on `1883`, REST API on
-`18083`) and `eclipse-mosquitto:2.1.4-alpine` (`1884`). Override with
+The compose file runs `emqx/emqx:6.3.3` (MQTT on `1883`, MQTT over TLS
+with a required client certificate on `8883`, REST API on `18083`),
+`eclipse-mosquitto:2.1.4-alpine` with passwords (`1884`), and a second
+Mosquitto for devices with certificates (`mosquitto-mtls`: TLS on
+`8884`, the backend's password listener on `1885`). Override with
 `EMQX_IMAGE`, `MOSQUITTO_IMAGE`, `MQTT_HOST`, `MQTT_EMQX_PORT`,
-`MQTT_EMQX_API_PORT`, `MQTT_MOSQUITTO_PORT`. After changing the
-fixture's declarations, re-render and
-`docker compose ... up -d --force-recreate mosquitto`; for EMQX the
-suite pushes the rules itself.
+`MQTT_EMQX_TLS_PORT`, `MQTT_EMQX_API_PORT`, `MQTT_MOSQUITTO_PORT`,
+`MQTT_MOSQUITTO_TLS_PORT`, `MQTT_MOSQUITTO_MTLS_BACKEND_PORT`. After
+changing the fixture's declarations, re-render and
+`docker compose ... up -d --force-recreate mosquitto mosquitto-mtls`;
+for EMQX the suite pushes the rules itself. EMQX calls the suite's
+stub authentication endpoint on the host as `host.docker.internal`
+(`MQTT_AUTH_STUB_HOST` to change the name).
 
 * `broker_enforcement_integration_test.exs` gets the rules generated
   from `AshMqtt.Test.Fixtures.Thing` and `ThingShadow` into the broker the way an
@@ -529,6 +689,27 @@ suite pushes the rules itself.
   `MQTT_BROKER_RESTART_CMD` set to a command that restarts the broker
   (`docker compose -f docker/docker-compose.yml restart emqx`) it also
   restarts the broker under the client.
+
+* `emqx_identity_integration_test.exs` (EMQX only) installs the HTTP
+  authenticator with `mix ash_mqtt.push.emqx_auth`, pointing at a stub
+  endpoint in the test, and connects devices with certificates from the
+  test CA to the listener that requires one: a device with its own
+  identity is accepted and confined to its topics; the same certificate
+  with another device's client id, another tenant as username, or the
+  backend's name and password is refused at connect; so are clients
+  without a certificate or with one from another CA; backend users
+  still log in through the built-in database; a failing endpoint lets
+  no device in. It also checks the exact request EMQX sends, the
+  `identity: :certificate` rules against an authenticator that lets
+  everyone in, and, with `MQTT_EMQX_CONF_LOAD_CMD` set to a command
+  that feeds its standard input to `emqx ctl conf load`, that EMQX
+  accepts the rendered snippet.
+* `mosquitto_identity_integration_test.exs` (Mosquitto only) runs
+  against `mosquitto-mtls` with the `identity: :certificate` rules: a
+  device is confined to its own device id whatever client id, username
+  or password it sends; no certificate, no connection; and it pins the
+  documented gaps (the tenant segment is free, tenant-wide topics are
+  left out).
 
 CI (`.github/workflows/ci.yml`) runs static checks plus the unit suite,
 and the integration suite against EMQX 6.3, EMQX 5.10 and Mosquitto 2.1.

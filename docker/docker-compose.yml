@@ -1,12 +1,21 @@
 # Brokers for the integration suite (`mix test --only integration`).
-# Both require authentication and deny everything the generated
+# All require authentication and deny everything the generated
 # authorization rules do not allow.
+#
+# Before the first `up`, create the throwaway PKI the TLS listeners use
+# (docker/pki) and render the Mosquitto ACL files; see README,
+# "Integration tests".
 services:
   emqx:
     image: ${EMQX_IMAGE:-emqx/emqx:6.3.3}
     ports:
       - "${MQTT_EMQX_PORT:-1883}:1883"
+      - "${MQTT_EMQX_TLS_PORT:-8883}:8883"
       - "${MQTT_EMQX_API_PORT:-18083}:18083"
+    # The HTTP authenticator of the mTLS tests calls a stub endpoint
+    # that the test process serves on the host.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     environment:
       EMQX_LOG__CONSOLE__LEVEL: warning
       # Password authentication against the built-in database; the
@@ -18,8 +27,19 @@ services:
       # the tests with `mix ash_mqtt.push.emqx_acl`.
       EMQX_AUTHORIZATION__NO_MATCH: deny
       EMQX_API_KEY__BOOTSTRAP_FILE: /opt/emqx/etc/ash_mqtt_api_keys
+      # The listener devices with a client certificate connect to: the
+      # settings `mix ash_mqtt.gen.emqx_auth` renders. The HTTP
+      # authenticator in front of the built-in database is pushed by
+      # the tests with `mix ash_mqtt.push.emqx_auth`.
+      EMQX_LISTENERS__SSL__DEFAULT__BIND: "0.0.0.0:8883"
+      EMQX_LISTENERS__SSL__DEFAULT__SSL_OPTIONS__CACERTFILE: /pki/ca.pem
+      EMQX_LISTENERS__SSL__DEFAULT__SSL_OPTIONS__CERTFILE: /pki/server.pem
+      EMQX_LISTENERS__SSL__DEFAULT__SSL_OPTIONS__KEYFILE: /pki/server.key
+      EMQX_LISTENERS__SSL__DEFAULT__SSL_OPTIONS__VERIFY: verify_peer
+      EMQX_LISTENERS__SSL__DEFAULT__SSL_OPTIONS__FAIL_IF_NO_PEER_CERT: "true"
     volumes:
       - ./emqx/api_keys:/opt/emqx/etc/ash_mqtt_api_keys:ro
+      - ./pki:/pki:ro
     healthcheck:
       test: ["CMD", "/opt/emqx/bin/emqx", "ctl", "status"]
       interval: 5s
@@ -32,4 +52,18 @@ services:
       - "${MQTT_MOSQUITTO_PORT:-1884}:1883"
     volumes:
       - ./mosquitto:/ash_mqtt:ro
+    entrypoint: ["/bin/sh", "/ash_mqtt/entrypoint.sh"]
+
+  # Mosquitto for devices that authenticate with a client certificate:
+  # port 8883 requires one and takes the username from its common name
+  # (`use_identity_as_username`), port 1883 is the backend's, with a
+  # password. Its ACL file is rendered with `--identity certificate`.
+  mosquitto-mtls:
+    image: ${MOSQUITTO_IMAGE:-eclipse-mosquitto:2.1.4-alpine}
+    ports:
+      - "${MQTT_MOSQUITTO_MTLS_BACKEND_PORT:-1885}:1883"
+      - "${MQTT_MOSQUITTO_TLS_PORT:-8884}:8883"
+    volumes:
+      - ./mosquitto-mtls:/ash_mqtt:ro
+      - ./pki:/pki:ro
     entrypoint: ["/bin/sh", "/ash_mqtt/entrypoint.sh"]

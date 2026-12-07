@@ -74,18 +74,28 @@ jobs:
       EMQX_IMAGE: ${{ matrix.emqx_image }}
       # Lets the suite restart the broker to test reconnecting.
       MQTT_BROKER_RESTART_CMD: docker compose -f docker/docker-compose.yml restart ${{ matrix.broker }}
+      # Lets the suite check that EMQX accepts the rendered
+      # authentication snippet (`emqx ctl conf load`, read from stdin).
+      MQTT_EMQX_CONF_LOAD_CMD: >-
+        docker compose -f docker/docker-compose.yml exec -T emqx
+        sh -c 'cat > /tmp/ash_mqtt_auth.hocon && emqx ctl conf load /tmp/ash_mqtt_auth.hocon'
     strategy:
       fail-fast: false
       matrix:
         include:
           - name: emqx 6.3
             broker: emqx
+            services: emqx
             emqx_image: emqx/emqx:6.3.3
           - name: emqx 5.10
             broker: emqx
+            services: emqx
             emqx_image: emqx/emqx:5.10.5
+          # mosquitto: password authentication; mosquitto-mtls: devices
+          # with client certificates.
           - name: mosquitto 2.1
             broker: mosquitto
+            services: mosquitto mosquitto-mtls
             emqx_image: ""
 
     steps:
@@ -107,24 +117,34 @@ jobs:
             mix-integration-${{ runner.os }}-${{ env.ELIXIR_VERSION }}-${{ env.OTP_VERSION }}-${{ hashFiles('**/mix.exs') }}-
 
       - run: mix deps.get
-      # Mosquitto loads its acl_file at start, so it is rendered before
-      # the broker comes up. EMQX gets its rules pushed over the REST
-      # API by the suite itself.
-      - name: Render the Mosquitto ACL file
-        run: >
-          mix ash_mqtt.gen.mosquitto_acl
-          --out docker/mosquitto/mosquitto.acl
-          --backend-user backend
-          --resource AshMqtt.Test.Fixtures.Thing
-          --resource AshMqtt.Test.Fixtures.ThingShadow
+      # The TLS listeners of the brokers need their certificates when
+      # they start: a throwaway CA and server certificate in docker/pki.
+      - name: Create the test PKI
+        run: mix run --no-start -e 'AshMqtt.Test.Pki.write!()'
+      # Mosquitto loads its acl_file at start, so both are rendered
+      # before the brokers come up. EMQX gets its rules and its HTTP
+      # authenticator pushed over the REST API by the suite itself.
+      - name: Render the Mosquitto ACL files
+        run: |
+          mix ash_mqtt.gen.mosquitto_acl \
+            --out docker/mosquitto/mosquitto.acl \
+            --backend-user backend \
+            --resource AshMqtt.Test.Fixtures.Thing \
+            --resource AshMqtt.Test.Fixtures.ThingShadow
+          mix ash_mqtt.gen.mosquitto_acl \
+            --out docker/mosquitto-mtls/mosquitto.acl \
+            --identity certificate --omit-unenforceable \
+            --backend-user backend \
+            --resource AshMqtt.Test.Fixtures.Thing \
+            --resource AshMqtt.Test.Fixtures.ThingShadow
       - name: Start MQTT broker
         run: |
           if [ -z "$EMQX_IMAGE" ]; then unset EMQX_IMAGE; fi
-          docker compose -f docker/docker-compose.yml up -d --wait ${{ matrix.broker }}
+          docker compose -f docker/docker-compose.yml up -d --wait ${{ matrix.services }}
       - run: mix test --only integration
       - name: Broker logs on failure
         if: failure()
-        run: docker compose -f docker/docker-compose.yml logs ${{ matrix.broker }}
+        run: docker compose -f docker/docker-compose.yml logs ${{ matrix.services }}
 
   # Single stable check name to require in branch protection, as in the
   # other soot-iot repos.

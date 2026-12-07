@@ -6,6 +6,42 @@ the project adheres to semantic versioning.
 
 ## [Unreleased]
 
+### Security
+- The generated rules isolate devices by MQTT username (tenant) and
+  client id (device), which a client chooses itself; a TLS client
+  certificate alone did not stop a device from claiming another
+  device's identity. New for deployments where devices authenticate
+  with certificates (subject `/O=<tenant_id>/CN=<device_id>`):
+  - `AshMqtt.BrokerConfig.EMQX.Auth`: the EMQX HTTP authenticator that
+    lets the backend check client id and username against the
+    certificate at connect, in front of the built-in database
+    authenticator, and the TLS listener settings that require a client
+    certificate. Rendered as HOCON (`render/1`,
+    `mix ash_mqtt.gen.emqx_auth`) or pushed over the REST API
+    (`AshMqtt.BrokerConfig.EMQX.Api.push_authenticator/2`,
+    `authenticator_requests/1`, `mix ash_mqtt.push.emqx_auth`).
+  - `identity: :certificate` for `AshMqtt.BrokerConfig.EMQX.render/2`
+    and `rules/2` (`--identity certificate`): `:device_id` renders as
+    `${cert_common_name}` instead of `${clientid}`.
+  - `identity: :certificate` for `AshMqtt.BrokerConfig.Mosquitto.render/2`
+    (`--identity certificate`), for listeners with
+    `use_identity_as_username true`: `:device_id` renders as `%u`, the
+    tenant is not bound, and declarations that need the tenant raise
+    (or are left out with `unenforceable: :omit` /
+    `--omit-unenforceable`).
+  - The Mosquitto documentation and the header of the generated file
+    now state that the default rules do not isolate the devices of one
+    tenant from each other (the client id is never authenticated).
+
+### Changed
+- The header of the generated Mosquitto ACL file has an added comment
+  block on device identity (files rendered before differ in that).
+- `AshMqtt.Topic.render/4` takes the identity source as an optional
+  fourth argument.
+- The integration compose stack needs a test PKI (`docker/pki`) before
+  it starts, exposes an mTLS listener on EMQX (`8883`) and has a second
+  Mosquitto service, `mosquitto-mtls`.
+
 ### Added
 - `command` declaration in the `mqtt` section: a request the backend
   sends to a device, with `topic`, `reply`, `timeout`, `payload_format`,
