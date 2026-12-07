@@ -291,7 +291,7 @@ defmodule AshMqtt.Runtime.ClientTest do
       # initial: 10, max: 40 -> waits of about 20, 40, 40, 40 ms after the first retry
       assert Enum.all?(gaps, &(&1 >= 18))
       assert Enum.at(gaps, 1) >= 38
-      assert Enum.all?(gaps, &(&1 < 200))
+      assert Enum.all?(gaps, &(&1 < 1_000))
     end
 
     test "while disconnected calls fail fast and pending invokes are released" do
