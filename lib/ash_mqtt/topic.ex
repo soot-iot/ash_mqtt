@@ -18,6 +18,9 @@ defmodule AshMqtt.Topic do
 
   @doc "List the placeholder atoms in a pattern, in left-to-right order."
   @spec variables(AshMqtt.pattern()) :: [atom()]
+  # Patterns come from DSL declarations in the operator's source, not
+  # from runtime input, so the set of atoms is bounded.
+  # sobelow_skip ["DOS.StringToAtom"]
   def variables(pattern) when is_binary(pattern) do
     pattern
     |> String.split("/")
@@ -52,16 +55,16 @@ defmodule AshMqtt.Topic do
     pattern
     |> String.split("/")
     |> Enum.map_join("/", fn
-      ":" <> name -> mapper.(String.to_atom(name))
+      ":" <> name -> mapper.(name)
       segment -> segment
     end)
   end
 
-  defp mosquitto_var(:tenant_id), do: "%u"
-  defp mosquitto_var(:device_id), do: "%c"
+  defp mosquitto_var("tenant_id"), do: "%u"
+  defp mosquitto_var("device_id"), do: "%c"
   defp mosquitto_var(_), do: "+"
 
-  defp emqx_var(:tenant_id), do: "${username}"
-  defp emqx_var(:device_id), do: "${clientid}"
+  defp emqx_var("tenant_id"), do: "${username}"
+  defp emqx_var("device_id"), do: "${clientid}"
   defp emqx_var(_), do: "+"
 end
