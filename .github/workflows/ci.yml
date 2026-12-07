@@ -57,6 +57,8 @@ jobs:
       - run: mix credo --strict
       - run: mix sobelow
       - run: mix test
+      # No warnings when compiled as a dependency without emqtt & co.
+      - run: sh test/without_optional_deps.sh
       - run: mix dialyzer --format github
 
   # Runs the `:integration`-tagged suite (test/integration/) against a
