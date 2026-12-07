@@ -94,3 +94,16 @@ jobs:
       - name: Broker logs on failure
         if: failure()
         run: docker compose -f docker/docker-compose.yml logs ${{ matrix.broker }}
+
+  # Single stable check name to require in branch protection, as in the
+  # other soot-iot repos.
+  ci-required:
+    name: ci-required
+    needs: [test, integration]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify required jobs succeeded
+        run: |
+          [[ "${{ needs.test.result }}" == "success" ]] || exit 1
+          [[ "${{ needs.integration.result }}" == "success" ]] || exit 1
