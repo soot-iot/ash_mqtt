@@ -2,7 +2,7 @@ defmodule AshMqtt.BrokerConfig.MosquittoTest do
   use ExUnit.Case, async: true
 
   alias AshMqtt.BrokerConfig.Mosquitto
-  alias AshMqtt.Test.Fixtures.{Device, DeviceShadow}
+  alias AshMqtt.Test.Fixtures.{Device, DeviceShadow, Thing}
 
   describe "render/2" do
     test "starts with a generated-by header that names the resources" do
@@ -11,39 +11,62 @@ defmodule AshMqtt.BrokerConfig.MosquittoTest do
       assert out =~ "Resources: AshMqtt.Test.Fixtures.Device"
     end
 
-    test "emits one pattern line per topic with the right mode" do
+    test ":tenant_isolated binds %u and leaves the device open" do
       out = Mosquitto.render([Device])
 
-      assert out =~ "pattern read tenants/%u/devices/%c/cmd"
-      assert out =~ "pattern write tenants/%u/devices/%c/up"
-      assert out =~ "pattern write tenants/%u/devices/%c/state"
+      assert out =~ "pattern read tenants/%u/devices/+/cmd\n"
+      assert out =~ "pattern write tenants/%u/devices/+/up\n"
+      assert out =~ "pattern write tenants/%u/devices/+/state\n"
+      refute out =~ "%c"
     end
 
-    test "emits readwrite for actions and the reply subtopic when reply: true" do
-      out = Mosquitto.render([Device])
+    test ":device_owned binds %u and %c" do
+      out = Mosquitto.render([Thing])
 
-      assert out =~ "pattern readwrite tenants/%u/devices/%c/cmd/reboot"
-      assert out =~ "pattern readwrite tenants/%u/devices/%c/cmd/read_config"
-      # read_config has reply: true → an extra reply subtopic ACL
-      assert out =~ "pattern readwrite tenants/%u/devices/%c/cmd/read_config/reply/+"
+      assert out =~ "pattern write tenants/%u/devices/%c/telemetry\n"
+      assert out =~ "pattern read tenants/%u/devices/%c/commands\n"
+      assert out =~ "pattern readwrite tenants/%u/devices/%c/state\n"
+      # per-topic override back to :tenant_isolated
+      assert out =~ "pattern readwrite tenants/%u/devices/+/presence\n"
     end
 
-    test "ends with a newline" do
+    test "actions: write on the request topic, read on the reply subtopic" do
       out = Mosquitto.render([Device])
+
+      assert out =~ "pattern write tenants/%u/devices/+/cmd/reboot\n"
+      assert out =~ "pattern write tenants/%u/devices/+/cmd/read_config\n"
+      assert out =~ "pattern read tenants/%u/devices/+/cmd/read_config/reply/+\n"
+      refute out =~ "cmd/reboot/reply"
+    end
+
+    test "ends with a newline and has no blank double lines" do
+      out = Mosquitto.render([Device, Thing], backend_users: ["backend"])
       assert String.ends_with?(out, "\n")
+      refute String.ends_with?(out, "\n\n")
     end
 
     test "includes shadow topics when a shadow-using resource is in the list" do
       out = Mosquitto.render([DeviceShadow])
 
-      assert out =~ "pattern read tenants/%u/devices/%c/shadow/desired"
-      assert out =~ "pattern read tenants/%u/devices/%c/shadow/delta"
-      assert out =~ "pattern read tenants/%u/devices/%c/shadow/get"
-      assert out =~ "pattern write tenants/%u/devices/%c/shadow/reported"
+      assert out =~ "pattern read tenants/%u/devices/+/shadow/desired\n"
+      assert out =~ "pattern read tenants/%u/devices/+/shadow/delta\n"
+      assert out =~ "pattern read tenants/%u/devices/+/shadow/get\n"
+      assert out =~ "pattern write tenants/%u/devices/+/shadow/reported\n"
     end
 
-    test "honours :public_subscribe ACL with two-line emission" do
-      defmodule PublicResource do
+    test "public policies use pattern lines, never bare topic lines" do
+      out = Mosquitto.render([Thing])
+
+      assert out =~ "pattern read tenants/+/announcements\n"
+      assert out =~ "pattern write tenants/%u/announcements\n"
+      assert out =~ "pattern write tenants/+/feedback\n"
+      assert out =~ "pattern read tenants/%u/feedback\n"
+      # A bare `topic` line outside a `user` block only covers anonymous clients.
+      refute out =~ ~r/^topic /m
+    end
+
+    test "the restricted side of a public policy follows the direction" do
+      defmodule InboundBroadcast do
         use Ash.Resource,
           domain: AshMqtt.Test.Fixtures.Domain,
           data_layer: Ash.DataLayer.Ets,
@@ -51,50 +74,34 @@ defmodule AshMqtt.BrokerConfig.MosquittoTest do
 
         attributes do
           uuid_primary_key :id
-        end
-
-        actions do
-          defaults [:read, :destroy, :create]
         end
 
         mqtt do
           acl :public_subscribe
-          topic "tenants/:tenant_id/broadcast/:topic", as: :broadcast, direction: :outbound
+          topic "tenants/:tenant_id/broadcast/:channel", as: :broadcast, direction: :inbound
         end
       end
 
-      out = Mosquitto.render([PublicResource])
-      # `pattern`, not `topic`: a bare `topic` line only covers anonymous clients.
+      out = Mosquitto.render([InboundBroadcast])
       assert out =~ "pattern read tenants/+/broadcast/+\n"
-      assert out =~ "pattern write tenants/%u/broadcast/+\n"
-      refute out =~ ~r/^topic /m
+      # inbound: devices do not publish here, so no owner write line
+      refute out =~ "pattern write"
     end
 
-    test "honours :public_publish ACL with two-line emission" do
-      defmodule PublicPublishResource do
-        use Ash.Resource,
-          domain: AshMqtt.Test.Fixtures.Domain,
-          data_layer: Ash.DataLayer.Ets,
-          extensions: [AshMqtt.Resource]
+    test ":backend_users get a user block after the pattern lines" do
+      out = Mosquitto.render([Device], backend_users: ["backend", "ingest"])
 
-        attributes do
-          uuid_primary_key :id
-        end
+      assert out =~ "user backend\ntopic readwrite #\n"
+      assert String.ends_with?(out, "user ingest\ntopic readwrite #\n")
 
-        actions do
-          defaults [:read, :destroy, :create]
-        end
+      [patterns, _users] = String.split(out, "user backend", parts: 2)
+      assert patterns =~ "pattern read"
+    end
 
-        mqtt do
-          acl :public_publish
-          topic "tenants/:tenant_id/inbox", as: :inbox, direction: :inbound
-        end
+    test "rejects a backend user that would break the file format" do
+      assert_raise ArgumentError, fn ->
+        Mosquitto.render([Device], backend_users: ["a\nuser b"])
       end
-
-      out = Mosquitto.render([PublicPublishResource])
-      assert out =~ "pattern write tenants/+/inbox\n"
-      assert out =~ "pattern read tenants/%u/inbox\n"
-      refute out =~ ~r/^topic /m
     end
   end
 end

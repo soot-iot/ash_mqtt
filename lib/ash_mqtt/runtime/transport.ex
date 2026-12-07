@@ -16,9 +16,14 @@ defmodule AshMqtt.Runtime.Transport do
   forward incoming messages to the owning process as
   `{:ash_mqtt_msg, %AshMqtt.Runtime.Message{}}`.
 
-  Connect & subscribe semantics are synchronous (`:ok | {:error, _}`).
-  Publish is best-effort and asynchronous; QoS-0 returns `:ok` on
-  enqueue. Failure modes are transport-specific.
+  Connect & subscribe semantics are synchronous (`:ok | {:error, _}`); a
+  subscription the broker refuses is
+  `{:error, {:subscribe_refused, reason_code}}`. A QoS-0 publish returns
+  `:ok` on enqueue; a QoS-1/2 publish the broker acknowledges with a
+  failure reason code is `{:error, {:publish_refused, reason_code}}`.
+  Whether a broker reports an unauthorized publish at all is up to the
+  broker (Mosquitto and EMQX's default `deny_action = ignore` may drop
+  it silently).
   """
 
   alias AshMqtt.Runtime.Message

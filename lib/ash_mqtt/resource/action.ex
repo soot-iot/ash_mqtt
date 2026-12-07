@@ -2,12 +2,11 @@ defmodule AshMqtt.Resource.Action do
   @moduledoc """
   Compile-time record for an Ash action exposed at an MQTT topic.
 
-  `reply: true` declares a request/response interaction over MQTT 5
-  features (response topics, correlation data, content type). The runtime
-  client handles correlation; this struct only carries the declaration.
-
-  `timeout` is in milliseconds and is used by the runtime for
-  `reply: true` actions to bound how long it waits for a response.
+  A message published on the topic is turned into a call of the Ash
+  action by `AshMqtt.Runtime.Listener`. `reply: true` makes it
+  request/response over MQTT 5 response topics and correlation data;
+  `timeout` (milliseconds) bounds how long `AshMqtt.Runtime.call/6`
+  waits for that reply.
   """
 
   defstruct [
@@ -17,6 +16,7 @@ defmodule AshMqtt.Resource.Action do
     :timeout,
     :payload_format,
     :qos,
+    :acl,
     __spark_metadata__: nil
   ]
 
@@ -25,7 +25,8 @@ defmodule AshMqtt.Resource.Action do
           topic: String.t(),
           reply: boolean() | nil,
           timeout: pos_integer() | nil,
-          payload_format: AshMqtt.Resource.Topic.payload_format() | nil,
-          qos: 0 | 1 | 2 | nil
+          payload_format: :json | :cbor | nil,
+          qos: 0 | 1 | 2 | nil,
+          acl: :tenant_isolated | :device_owned | nil
         }
 end

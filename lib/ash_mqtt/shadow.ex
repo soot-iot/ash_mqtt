@@ -46,7 +46,7 @@ defmodule AshMqtt.Shadow do
       qos: [type: {:one_of, [0, 1, 2]}, default: 1],
       retain: [type: :boolean, default: true],
       payload_format: [
-        type: {:one_of, [:json, :cbor, :protobuf]},
+        type: {:one_of, [:json, :cbor]},
         default: :json
       ],
       acl: [
@@ -66,5 +66,7 @@ defmodule AshMqtt.Shadow do
     ]
   }
 
-  use Spark.Dsl.Extension, sections: [@declaration]
+  use Spark.Dsl.Extension,
+    sections: [@declaration],
+    transformers: [AshMqtt.Shadow.Transformers.ValidateBase]
 end

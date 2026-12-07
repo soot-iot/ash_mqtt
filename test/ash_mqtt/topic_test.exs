@@ -28,10 +28,65 @@ defmodule AshMqtt.TopicTest do
     end
   end
 
-  describe "match_filter/2" do
+  describe "render/3" do
+    test "only the named identity placeholders are bound" do
+      pattern = "tenants/:tenant_id/devices/:device_id/up"
+
+      assert AshMqtt.Topic.render(pattern, :mosquitto, [:tenant_id]) == "tenants/%u/devices/+/up"
+
+      assert AshMqtt.Topic.render(pattern, :emqx, [:device_id]) ==
+               "tenants/+/devices/${clientid}/up"
+
+      assert AshMqtt.Topic.render(pattern, :emqx, []) == "tenants/+/devices/+/up"
+    end
+
+    test "a non-identity placeholder is never bound" do
+      assert AshMqtt.Topic.render("a/:stream", :emqx, [:stream]) == "a/+"
+    end
+  end
+
+  describe "match_filter/1" do
     test "every variable becomes a single-level wildcard" do
-      assert AshMqtt.Topic.match_filter("tenants/:tenant_id/+/up", :emqx) ==
-               "tenants/+/+/up"
+      assert AshMqtt.Topic.match_filter("tenants/:tenant_id/+/up") == "tenants/+/+/up"
+    end
+  end
+
+  describe "expand/2" do
+    test "accepts maps and keyword lists, with atom or string keys" do
+      assert AshMqtt.Topic.expand("a/:x/:y", %{"x" => 1, y: "two"}) == {:ok, "a/1/two"}
+      assert AshMqtt.Topic.expand("a/:x", x: "v") == {:ok, "a/v"}
+    end
+
+    test "reports a missing variable" do
+      assert AshMqtt.Topic.expand("a/:x/:y", x: "1") == {:error, {:missing_variable, :y}}
+    end
+
+    test "refuses values that would change the topic's shape" do
+      for bad <- ["", "a/b", "+", "#", "x#"] do
+        assert AshMqtt.Topic.expand("a/:x", x: bad) == {:error, {:invalid_variable, :x}}
+      end
+    end
+  end
+
+  describe "extract/2" do
+    test "returns the placeholder values" do
+      assert AshMqtt.Topic.extract("a/:x/b/:y", "a/1/b/2") == {:ok, %{x: "1", y: "2"}}
+    end
+
+    test "rejects topics of another shape" do
+      assert AshMqtt.Topic.extract("a/:x/b", "a/1/c") == :error
+      assert AshMqtt.Topic.extract("a/:x", "a/1/2") == :error
+      assert AshMqtt.Topic.extract("a/:x/b", "a//b") == :error
+    end
+  end
+
+  describe "matches?/2" do
+    test "implements + and # wildcards" do
+      assert AshMqtt.Topic.matches?("a/+/c", "a/b/c")
+      refute AshMqtt.Topic.matches?("a/+/c", "a/b/c/d")
+      assert AshMqtt.Topic.matches?("a/#", "a/b/c")
+      assert AshMqtt.Topic.matches?("a/#", "a")
+      refute AshMqtt.Topic.matches?("a/#", "b")
     end
   end
 end

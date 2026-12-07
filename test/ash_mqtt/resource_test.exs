@@ -92,7 +92,7 @@ defmodule AshMqtt.ResourceTest do
 
           mqtt do
             payload_format :nonexistent
-            topic "a/b", as: :a
+            topic "tenants/:tenant_id/b", as: :a
           end
         end
       end
@@ -112,9 +112,126 @@ defmodule AshMqtt.ResourceTest do
 
           mqtt do
             qos 7
-            topic "a/b", as: :a
+            topic "tenants/:tenant_id/b", as: :a
           end
         end
+      end
+    end
+  end
+
+  describe "effective_acl/2 for actions" do
+    alias AshMqtt.Test.Fixtures.Thing
+
+    test "falls back to the section acl and honours the per-action override" do
+      assert Info.effective_acl(Thing, Info.action(Thing, :register)) == :device_owned
+      assert Info.effective_acl(Thing, Info.action(Thing, :list_mine)) == :tenant_isolated
+    end
+  end
+
+  describe "compile-time validation of declarations" do
+    defp compile_resource(name, mqtt_body, actions \\ "defaults [:read]") do
+      Code.compile_string("""
+      defmodule AshMqtt.ResourceTest.#{name} do
+        use Ash.Resource,
+          domain: AshMqtt.Test.Fixtures.Domain,
+          data_layer: Ash.DataLayer.Ets,
+          extensions: [AshMqtt.Resource]
+
+        attributes do
+          uuid_primary_key :id
+        end
+
+        actions do
+          #{actions}
+        end
+
+        mqtt do
+          #{mqtt_body}
+        end
+      end
+      """)
+    end
+
+    test "an action must name an Ash action of the resource" do
+      error =
+        assert_raise Spark.Error.DslError, fn ->
+          compile_resource(
+            "UnknownAction",
+            ~s(action :reboot, topic: "tenants/:tenant_id/reboot")
+          )
+        end
+
+      assert Exception.message(error) =~ "does not match an Ash action"
+      assert Exception.message(error) =~ ":read"
+    end
+
+    test "an existing Ash action is accepted" do
+      assert [_ | _] =
+               compile_resource("KnownAction", ~s(action :read, topic: "tenants/:tenant_id/read"))
+    end
+
+    test ":tenant_isolated needs a :tenant_id placeholder" do
+      error =
+        assert_raise Spark.Error.DslError, fn ->
+          compile_resource("NoTenant", ~s(topic "blob/:device_id", as: :blob))
+        end
+
+      assert Exception.message(error) =~ "`:tenant_id` placeholder"
+    end
+
+    test ":device_owned needs a :device_id placeholder" do
+      assert_raise Spark.Error.DslError, ~r/`:device_id` placeholder/, fn ->
+        compile_resource("NoDevice", ~s(topic "tenants/:tenant_id/x", as: :x, acl: :device_owned))
+      end
+
+      assert [_ | _] =
+               compile_resource(
+                 "SingleTenant",
+                 ~s(topic "devices/:device_id/x", acl: :device_owned)
+               )
+    end
+
+    test "public policies need no placeholder" do
+      assert [_ | _] =
+               compile_resource("Public", ~s(topic "news", as: :news, acl: :public_subscribe))
+    end
+
+    test "an action's payload format must be :json or :cbor" do
+      assert_raise Spark.Error.DslError, ~r/payload_format :opaque/, fn ->
+        compile_resource("OpaqueAction", """
+        payload_format :opaque
+        action :read, topic: "tenants/:tenant_id/read"
+        """)
+      end
+
+      assert [_ | _] =
+               compile_resource("OpaqueSectionJsonAction", """
+               payload_format :opaque
+               action :read, topic: "tenants/:tenant_id/read", payload_format: :json
+               """)
+    end
+
+    test "an action's acl must be :tenant_isolated or :device_owned" do
+      assert_raise Spark.Error.DslError, ~r/acl :public_publish/, fn ->
+        compile_resource("PublicAction", """
+        acl :public_publish
+        action :read, topic: "tenants/:tenant_id/read"
+        """)
+      end
+    end
+
+    test "an action's topic must carry the placeholder its acl isolates on" do
+      assert_raise Spark.Error.DslError, ~r/`:device_id` placeholder/, fn ->
+        compile_resource(
+          "ActionNoDevice",
+          ~s(action :read, topic: "tenants/:tenant_id/read", acl: :device_owned)
+        )
+      end
+    end
+
+    test ":protobuf is not a payload format" do
+      assert_raise Spark.Error.DslError, fn ->
+        compile_resource("Protobuf", ~s(topic "tenants/:tenant_id/x", payload_format: :protobuf))
       end
     end
   end

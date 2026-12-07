@@ -1,12 +1,25 @@
+# Brokers for the integration suite (`mix test --only integration`).
+# Both require authentication and deny everything the generated
+# authorization rules do not allow.
 services:
   emqx:
-    image: emqx/emqx:5.8.0
-    container_name: ash_mqtt_emqx
+    image: ${EMQX_IMAGE:-emqx/emqx:6.3.3}
     ports:
       - "${MQTT_EMQX_PORT:-1883}:1883"
+      - "${MQTT_EMQX_API_PORT:-18083}:18083"
     environment:
-      EMQX_ALLOW_ANONYMOUS: "true"
-      EMQX_LOG__CONSOLE_HANDLER__LEVEL: warning
+      EMQX_LOG__CONSOLE__LEVEL: warning
+      # Password authentication against the built-in database; the
+      # tests create the users through the REST API.
+      EMQX_AUTHENTICATION__1__MECHANISM: password_based
+      EMQX_AUTHENTICATION__1__BACKEND: built_in_database
+      EMQX_AUTHENTICATION__1__USER_ID_TYPE: username
+      # Deny what no rule matches. The rules themselves are pushed by
+      # the tests with `mix ash_mqtt.push.emqx_acl`.
+      EMQX_AUTHORIZATION__NO_MATCH: deny
+      EMQX_API_KEY__BOOTSTRAP_FILE: /opt/emqx/etc/ash_mqtt_api_keys
+    volumes:
+      - ./emqx/api_keys:/opt/emqx/etc/ash_mqtt_api_keys:ro
     healthcheck:
       test: ["CMD", "/opt/emqx/bin/emqx", "ctl", "status"]
       interval: 5s
@@ -14,9 +27,9 @@ services:
       retries: 20
 
   mosquitto:
-    image: eclipse-mosquitto:2.0
-    container_name: ash_mqtt_mosquitto
+    image: ${MOSQUITTO_IMAGE:-eclipse-mosquitto:2.1.4-alpine}
     ports:
       - "${MQTT_MOSQUITTO_PORT:-1884}:1883"
     volumes:
-      - ./mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      - ./mosquitto:/ash_mqtt:ro
+    entrypoint: ["/bin/sh", "/ash_mqtt/entrypoint.sh"]

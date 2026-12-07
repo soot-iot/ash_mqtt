@@ -9,7 +9,8 @@ defmodule AshMqtt.Runtime.IntegrationTest do
 
   Selects which broker via the `MQTT_BROKER` environment variable
   (`emqx` or `mosquitto`); ports default to `1883`/`1884` to match
-  `docker/docker-compose.yml`.
+  `docker/docker-compose.yml`. Enforcement of the generated broker
+  configuration is covered by `AshMqtt.BrokerEnforcementIntegrationTest`.
   """
 
   use ExUnit.Case, async: false
@@ -23,9 +24,10 @@ defmodule AshMqtt.Runtime.IntegrationTest do
   alias AshMqtt.Test.BrokerEnv
 
   setup_all do
-    %{host: host, port: port, broker: broker} = BrokerEnv.endpoint()
-    BrokerEnv.await_broker!(host, port)
-    {:ok, host: host, port: port, broker: broker}
+    %{host: host, port: port, broker: broker} = endpoint = BrokerEnv.endpoint()
+    BrokerEnv.await_broker!(endpoint)
+    BrokerEnv.provision!(endpoint)
+    {:ok, host: host, port: port, broker: broker, endpoint: endpoint}
   end
 
   setup ctx do
@@ -34,14 +36,11 @@ defmodule AshMqtt.Runtime.IntegrationTest do
   end
 
   defp start_client!(ctx, extra \\ []) do
+    # The brokers require authentication; this suite is about the
+    # client, so it connects as the backend user, which may use any topic.
     transport_opts =
-      [
-        host: String.to_charlist(ctx.host),
-        port: ctx.port,
-        clientid: "ash_mqtt_test_" <> BrokerEnv.rand_hex(),
-        clean_start: true,
-        keepalive: 30
-      ]
+      ctx.endpoint
+      |> BrokerEnv.connect_opts(BrokerEnv.backend(), "ash_mqtt_test_" <> BrokerEnv.rand_hex())
       |> Keyword.merge(extra)
 
     {:ok, client} =
@@ -207,10 +206,17 @@ defmodule AshMqtt.Runtime.IntegrationTest do
       :ok =
         Client.publish(pub, topic, "{\"k\":1}",
           qos: 1,
-          content_type: "application/json"
+          content_type: "application/json",
+          response_topic: topic <> "/reply/abc",
+          correlation_data: <<1, 2, 3>>,
+          user_properties: %{"trace" => "t-1"}
         )
 
-      assert_receive {:got, %Message{topic: ^topic, content_type: "application/json"}}, 5_000
+      assert_receive {:got, %Message{topic: ^topic} = msg}, 5_000
+      assert msg.content_type == "application/json"
+      assert msg.response_topic == topic <> "/reply/abc"
+      assert msg.correlation_data == <<1, 2, 3>>
+      assert msg.user_properties == %{"trace" => "t-1"}
     end
   end
 

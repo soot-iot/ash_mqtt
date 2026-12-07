@@ -7,8 +7,8 @@ defmodule Mix.Tasks.AshMqtt.InstallTest do
     test "exposes the documented option schema" do
       info = Mix.Tasks.AshMqtt.Install.info([], nil)
       assert info.group == :ash_mqtt
-      assert info.schema == [example: :boolean, yes: :boolean]
-      assert info.aliases == [y: :yes, e: :example]
+      assert info.schema == [yes: :boolean]
+      assert info.aliases == [y: :yes]
     end
   end
 
@@ -16,6 +16,14 @@ defmodule Mix.Tasks.AshMqtt.InstallTest do
     test "creates priv/broker/.gitkeep" do
       test_project(files: %{})
       |> Igniter.compose_task("ash_mqtt.install", [])
+      |> assert_creates("priv/broker/.gitkeep")
+    end
+  end
+
+  describe "composition" do
+    test "tolerates the --example flag soot.install hands to every child installer" do
+      test_project(files: %{})
+      |> Igniter.compose_task("ash_mqtt.install", ["--example"])
       |> assert_creates("priv/broker/.gitkeep")
     end
   end

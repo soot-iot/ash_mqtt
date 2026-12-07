@@ -46,9 +46,9 @@ defmodule AshMqtt.Resource.Info do
   def effective_payload_format(_resource, %{payload_format: fmt}) when not is_nil(fmt), do: fmt
   def effective_payload_format(resource, _), do: mqtt_payload_format!(resource)
 
-  @doc "Resolve a topic's effective ACL policy."
-  @spec effective_acl(module(), Topic.t()) :: atom()
-  def effective_acl(_resource, %Topic{acl: acl}) when not is_nil(acl), do: acl
+  @doc "Resolve a topic-or-action's effective ACL policy."
+  @spec effective_acl(module(), Topic.t() | Action.t()) :: Topic.acl()
+  def effective_acl(_resource, %{acl: acl}) when not is_nil(acl), do: acl
   def effective_acl(resource, _), do: mqtt_acl!(resource)
 
   @doc "Look up a topic by its `as:` short name. Returns nil when missing."

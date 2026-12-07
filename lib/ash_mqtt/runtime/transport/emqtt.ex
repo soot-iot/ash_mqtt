@@ -73,8 +73,16 @@ defmodule AshMqtt.Runtime.Transport.EMQTT do
   @impl true
   def subscribe(%__MODULE__{pid: pid}, filter, qos) do
     case :emqtt.subscribe(pid, %{}, [{filter, [{:qos, qos}]}]) do
-      {:ok, _props, _reasons} -> :ok
-      {:error, _} = err -> err
+      {:ok, _props, reasons} ->
+        # A SUBACK reason code of 0x80 or above is a refusal (0x87 is
+        # "not authorized").
+        case Enum.find(reasons, &(&1 >= 0x80)) do
+          nil -> :ok
+          code -> {:error, {:subscribe_refused, code}}
+        end
+
+      {:error, _} = err ->
+        err
     end
   end
 
@@ -124,6 +132,12 @@ defmodule AshMqtt.Runtime.Transport.EMQTT do
   end
 
   defp normalise(:ok), do: :ok
+
+  # QoS 1/2 acknowledgements carry a reason code; 0x80 and above mean
+  # the broker did not accept the message (0x87 is "not authorized").
+  defp normalise({:ok, %{reason_code: code}}) when is_integer(code) and code >= 0x80,
+    do: {:error, {:publish_refused, code}}
+
   defp normalise({:ok, _}), do: :ok
   defp normalise({:error, _} = err), do: err
 

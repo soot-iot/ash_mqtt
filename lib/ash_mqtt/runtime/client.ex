@@ -25,6 +25,11 @@ defmodule AshMqtt.Runtime.Client do
         AshMqtt.Runtime.Client.dispatch(client, "tenants/+/devices/+/cmd/reboot",
           fn msg -> handle_reboot(msg) end)
 
+  The client works on plain topics and binaries. `AshMqtt.Runtime`
+  layers the DSL declarations on top of it (topic expansion, payload
+  encoding, declared QoS/retain/timeout), and
+  `AshMqtt.Runtime.Listener` serves declared actions through it.
+
   ## Reply correlation
 
   `invoke/3` allocates a fresh correlation id (16 random bytes), generates
@@ -122,10 +127,18 @@ defmodule AshMqtt.Runtime.Client do
     GenServer.call(server, {:invoke, topic, opts}, timeout + 500)
   end
 
-  @doc "Subscribe to a topic filter and route incoming messages to `handler`."
-  @spec dispatch(t(), String.t(), (Message.t() -> any())) :: :ok | {:error, term()}
-  def dispatch(server, topic_filter, handler) when is_function(handler, 1) do
-    GenServer.call(server, {:dispatch, topic_filter, handler})
+  @doc """
+  Subscribe to a topic filter and route incoming messages to `handler`.
+
+  Options:
+    * `:qos` — subscription QoS (default 1).
+
+  Returns `{:error, {:subscribe_refused, reason_code}}` when the broker
+  refuses the subscription (for example for lack of permission).
+  """
+  @spec dispatch(t(), String.t(), (Message.t() -> any()), keyword()) :: :ok | {:error, term()}
+  def dispatch(server, topic_filter, handler, opts \\ []) when is_function(handler, 1) do
+    GenServer.call(server, {:dispatch, topic_filter, handler, Keyword.get(opts, :qos, 1)})
   end
 
   @doc "Stop the client and disconnect the transport."
@@ -192,8 +205,8 @@ defmodule AshMqtt.Runtime.Client do
     end
   end
 
-  def handle_call({:dispatch, topic_filter, handler}, _from, state) do
-    case state.transport_mod.subscribe(state.transport, topic_filter, 1) do
+  def handle_call({:dispatch, topic_filter, handler, qos}, _from, state) do
+    case state.transport_mod.subscribe(state.transport, topic_filter, qos) do
       :ok ->
         handlers = Map.put(state.handlers, topic_filter, handler)
         {:reply, :ok, %{state | handlers: handlers}}
@@ -303,16 +316,6 @@ defmodule AshMqtt.Runtime.Client do
       :error
   end
 
-  # MQTT topic filter wildcard match: `+` matches one segment, `#`
-  # matches the rest.
   @doc false
-  def topic_matches?(filter, topic) do
-    do_match(String.split(filter, "/"), String.split(topic, "/"))
-  end
-
-  defp do_match([], []), do: true
-  defp do_match(["#" | _], _rest), do: true
-  defp do_match(["+" | f_rest], [_ | t_rest]), do: do_match(f_rest, t_rest)
-  defp do_match([same | f_rest], [same | t_rest]), do: do_match(f_rest, t_rest)
-  defp do_match(_, _), do: false
+  defdelegate topic_matches?(filter, topic), to: AshMqtt.Topic, as: :matches?
 end

@@ -1,25 +1,26 @@
 defmodule AshMqtt do
   @moduledoc """
-  MQTT topic declarations for Ash resources.
+  MQTT for Ash resources.
 
-  Two DSL extensions, used together or independently:
+    * `AshMqtt.Resource` — the `mqtt do … end` section: topic patterns
+      with QoS, retain, payload format and ACL policy, and Ash actions
+      exposed at MQTT topics.
+    * `AshMqtt.Shadow` — the `mqtt_shadow do … end` section, which
+      expands a base topic into the four conventional shadow topics
+      (`desired`, `reported`, `delta`, `get`).
+    * `AshMqtt.BrokerConfig` — turns the declarations into grants, which
+      `AshMqtt.BrokerConfig.Mosquitto` renders as an `acl_file` and
+      `AshMqtt.BrokerConfig.EMQX` as an `acl.conf`
+      (`AshMqtt.BrokerConfig.EMQX.Api` loads it over EMQX's REST API).
+    * `AshMqtt.Runtime.Listener` — serves the declared actions: a
+      message on an action topic becomes a call of the Ash action.
+    * `AshMqtt.Runtime` — publish, subscribe and call by declaration,
+      on top of `AshMqtt.Runtime.Client`, the MQTT 5 client.
+    * `AshMqtt.Payload` — the codecs behind `payload_format`.
 
-    * **Resource extension** (`AshMqtt.Resource`) — declare topic patterns,
-      QoS, retain, payload format, and ACL policy on an Ash resource. The
-      declarations compile to broker-specific config (Mosquitto ACL files,
-      an EMQX JSON bundle) via `AshMqtt.BrokerConfig`.
-    * **Shadow extension** (`AshMqtt.Shadow`) — a thin DSL that expands a
-      base topic into the four conventional shadow topics
-      (`desired`, `reported`, `delta`, `get`) following the AWS / Azure
-      convention so existing tooling and devices interop.
-
-  Topic patterns use `:variable` placeholders. The renderers translate
-  these to broker-native template syntax (`%u` / `%c` in Mosquitto,
-  `${username}` / `${clientid}` in EMQX) per `AshMqtt.Topic`.
-
-  `AshMqtt.Runtime.Client` is a separate MQTT 5 client with
-  request/reply correlation. It works on plain topics and binaries and
-  does not read the DSL declarations.
+  Topic patterns use `:variable` placeholders. `:tenant_id` stands for
+  the connected client's username and `:device_id` for its client id;
+  see `AshMqtt.Topic`.
   """
 
   @typedoc "An MQTT topic pattern with `:variable` placeholders, e.g. `tenants/:tenant_id/devices/:device_id/up`."

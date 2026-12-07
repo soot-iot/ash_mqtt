@@ -2,7 +2,7 @@ defmodule Mix.Tasks.AshMqtt.Install.Docs do
   @moduledoc false
 
   def short_doc do
-    "Installs the ash_mqtt MQTT-as-Ash-transport library into a Phoenix project"
+    "Installs ash_mqtt: formatter rules and the broker-config output directory"
   end
 
   def example do
@@ -16,12 +16,11 @@ defmodule Mix.Tasks.AshMqtt.Install.Docs do
     Imports the `ash_mqtt` formatter rules, creates the `priv/broker/`
     output directory, and sets `config :ash_mqtt, broker_config_dir:`,
     which `mix ash_mqtt.gen.mosquitto_acl` and
-    `mix ash_mqtt.gen.emqx_config` use as their default output location.
+    `mix ash_mqtt.gen.emqx_acl` use as their default output location.
     Composed by `mix soot.install`; can also be run standalone.
 
-    `ash_mqtt` is a broker-side concern — it renders a Mosquitto ACL
-    file and an EMQX JSON bundle from the MQTT DSL declared in the
-    operator's resources. The installer therefore does not patch any
+    The broker configuration (a Mosquitto ACL file, an EMQX `acl.conf`)
+    is rendered from the MQTT DSL declared in the operator's resources. The installer therefore does not patch any
     Phoenix routers; the MQTT listener lives in the broker the operator
     deploys alongside their app.
 
@@ -33,10 +32,6 @@ defmodule Mix.Tasks.AshMqtt.Install.Docs do
 
     ## Options
 
-      * `--example` — same shape as the rest of the Soot installers;
-        currently a no-op for `ash_mqtt` since the broker config is only
-        meaningful once the operator has declared MQTT topics on their
-        Ash resources.
       * `--yes` — answer yes to dependency-fetching prompts.
     """
   end
@@ -58,9 +53,9 @@ if Code.ensure_loaded?(Igniter) do
         example: __MODULE__.Docs.example(),
         only: nil,
         composes: [],
-        schema: [example: :boolean, yes: :boolean],
-        defaults: [example: false, yes: false],
-        aliases: [y: :yes, e: :example]
+        schema: [yes: :boolean],
+        defaults: [yes: false],
+        aliases: [y: :yes]
       }
     end
 
@@ -100,12 +95,12 @@ if Code.ensure_loaded?(Igniter) do
       Once you have declared MQTT topics on your Ash resources, run:
 
         mix ash_mqtt.gen.mosquitto_acl --resource MyApp.Device
-        mix ash_mqtt.gen.emqx_config --resource MyApp.Device
+        mix ash_mqtt.gen.emqx_acl --resource MyApp.Device
 
-      to render `mosquitto.acl` / `emqx.json` into that directory
-      (`mix soot.broker.gen_config` does both when you use the `soot`
-      package). Mount the ACL file into your Mosquitto container, or
-      feed the JSON bundle to your EMQX provisioning.
+      to render `mosquitto.acl` / `emqx_acl.conf` into that directory.
+      Mount the ACL file into your Mosquitto container; mount the EMQX
+      file as `etc/acl.conf` or load it into a running broker with
+      `mix ash_mqtt.push.emqx_acl`.
       """)
     end
   end

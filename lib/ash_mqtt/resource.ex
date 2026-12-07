@@ -65,7 +65,7 @@ defmodule AshMqtt.Resource do
         doc: "Per-topic retain override. Defaults to the section-level retain."
       ],
       payload_format: [
-        type: {:one_of, [:json, :cbor, :arrow_ipc, :protobuf, :opaque]},
+        type: {:one_of, [:json, :cbor, :arrow_ipc, :opaque]},
         doc: "Per-topic payload format. Defaults to the section-level payload_format."
       ],
       acl: [
@@ -84,31 +84,37 @@ defmodule AshMqtt.Resource do
         type: :atom,
         required: true,
         doc:
-          "Name of the action. By convention the Ash action it corresponds to; this is not verified."
+          "Name of the Ash action on this resource that a message on the topic invokes. Checked at compile time."
       ],
       topic: [
         type: :string,
         required: true,
-        doc: "Topic pattern at which the action is invoked."
+        doc:
+          "Topic pattern at which the action is invoked. Placeholder values are passed to the action as inputs of the same name."
       ],
       reply: [
         type: :boolean,
         default: false,
         doc:
-          "If true, the action is request/response: the caller supplies an MQTT 5 response topic under `<topic>/reply/` and correlates the reply."
+          "If true, the action is request/response: the caller supplies an MQTT 5 response topic under `<topic>/reply/` and the result is published there with the request's correlation data."
       ],
       timeout: [
         type: :pos_integer,
         default: 5_000,
-        doc: "Milliseconds to wait for a reply when `reply: true`."
+        doc: "Milliseconds `AshMqtt.Runtime.call/6` waits for the reply when `reply: true`."
       ],
       payload_format: [
-        type: {:one_of, [:json, :cbor, :arrow_ipc, :protobuf, :opaque]},
-        doc: "Payload format for the request and (if applicable) reply body."
+        type: {:one_of, [:json, :cbor]},
+        doc:
+          "Payload format for the request and (if applicable) reply body. Defaults to the section-level payload_format, which must then be `:json` or `:cbor`."
       ],
       qos: [
         type: {:one_of, [0, 1, 2]},
-        doc: "Per-action QoS override."
+        doc: "Per-action QoS override. Defaults to the section-level qos."
+      ],
+      acl: [
+        type: {:one_of, [:tenant_isolated, :device_owned]},
+        doc: "Per-action ACL override. Defaults to the section-level acl."
       ]
     ]
   }
@@ -129,7 +135,7 @@ defmodule AshMqtt.Resource do
         doc: "Section-level retain default."
       ],
       payload_format: [
-        type: {:one_of, [:json, :cbor, :arrow_ipc, :protobuf, :opaque]},
+        type: {:one_of, [:json, :cbor, :arrow_ipc, :opaque]},
         default: :json,
         doc: "Section-level payload format default."
       ],
@@ -141,5 +147,7 @@ defmodule AshMqtt.Resource do
     ]
   }
 
-  use Spark.Dsl.Extension, sections: [@mqtt]
+  use Spark.Dsl.Extension,
+    sections: [@mqtt],
+    transformers: [AshMqtt.Resource.Transformers.ValidateDeclarations]
 end

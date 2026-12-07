@@ -1,60 +1,67 @@
 defmodule AshMqtt.BrokerConfig.Mosquitto do
   @moduledoc """
-  Render an MQTT-enabled set of resources to a Mosquitto ACL file.
+  Render an MQTT-enabled set of resources to a Mosquitto ACL file
+  (the `acl_file` option of `mosquitto.conf`).
 
-  The output is in the standard Mosquitto `acl_file` format:
+  Every grant from `AshMqtt.BrokerConfig.grants/1` becomes one `pattern`
+  line. `pattern` lines apply to every client and substitute `%u` with
+  the client's username and `%c` with its client id:
 
-      # comment
-      user <username-pattern-or-name>
-      topic <readwrite|read|write|deny> <topic-filter>
-      ...
+      pattern read tenants/%u/devices/+/cmd
+      pattern write tenants/%u/devices/%c/up
 
-  Mosquitto's pattern variables (`%u` for username, `%c` for client id)
-  are substituted from `:tenant_id` / `:device_id` placeholders. Other
-  placeholders become `+` (single-level wildcard).
+  `publish` grants render as `write`, `subscribe` as `read`, and `all`
+  as `readwrite`. See `AshMqtt.BrokerConfig` for how policies and
+  directions turn into grants.
 
-  ## ACL policies
+  ## What the broker has to provide
 
-    * `:tenant_isolated` — emits a `pattern` block (applies to every
-      authenticated user) where each user's tenant is enforced via `%u`
-      and the device id via `%c`. This is the default and what most
-      device topics use.
-    * `:device_owned` — like `:tenant_isolated` but stricter: read+write
-      both go through `%c`-bound topics; this enforces per-device
-      isolation in addition to per-tenant.
-    * `:public_subscribe` — every client may subscribe (a `pattern read`
-      line with the placeholders widened to `+`); only the matching
-      tenant may publish.
-    * `:public_publish` — every client may publish; the tenant scope
-      still gates subscribe.
+  An `acl_file` denies everything it does not allow, so the file is
+  deny-by-default on its own. The rules are only as good as the
+  identity behind `%u` and `%c`: run the listener with
+  `allow_anonymous false` and an authentication setup in which a client
+  cannot choose another tenant's username or another device's client
+  id (for example mutual TLS with `use_identity_as_username true`, or
+  a password file together with `clientid_prefixes` / a plugin that
+  ties the client id to the credentials).
 
-  The `direction:` declared on a topic (or action) constrains read vs.
-  write:
+  Mosquitto never substitutes a username or client id that contains
+  `+`, `#` or `/`; such clients match no `pattern` line.
 
-    * `:inbound`        — backend → device. Devices subscribe, backend
-      publishes. ACL grants `read` to devices.
-    * `:outbound`       — device → backend. Devices publish, backend
-      subscribes. ACL grants `write` to devices.
-    * `:bidirectional`  — both. ACL grants `readwrite`.
+  Mosquitto checks `read` access when a message is delivered, not when
+  the client subscribes: a SUBSCRIBE to a topic the client may not read
+  is acknowledged and then never receives anything.
+
+  ## Backend access
+
+  The process that serves actions and consumes device traffic needs
+  access across all tenants. Name its username(s) in `:backend_users`
+  to get a `user` block with `topic readwrite #` for each.
   """
 
   alias AshMqtt.BrokerConfig
-  alias AshMqtt.Resource.{Action, Info, Topic}
+  alias AshMqtt.BrokerConfig.Grant
 
   @doc """
   Render an ACL file body for a list of resources.
 
-  Output ends with a newline. The header is a comment naming the
-  generator and the resource list so the file can be sanity-checked at
-  the broker.
+  Options:
+
+    * `:backend_users` — usernames granted `readwrite #` (default `[]`).
+    * `:header` — replaces the generated comment header.
+
+  Output ends with a newline.
   """
   @spec render([module()], keyword()) :: String.t()
   def render(resources, opts \\ []) when is_list(resources) do
     header = Keyword.get(opts, :header, default_header(resources))
+    backend_users = Keyword.get(opts, :backend_users, [])
 
-    body = Enum.map_join(resources, "\n", &resource_block/1)
+    Enum.each(backend_users, &validate_username!/1)
 
-    header <> body <> "\n"
+    blocks = Enum.map(resources, &resource_block/1) ++ Enum.map(backend_users, &backend_block/1)
+
+    header <> Enum.join(blocks, "\n")
   end
 
   defp default_header(resources) do
@@ -69,97 +76,32 @@ defmodule AshMqtt.BrokerConfig.Mosquitto do
   end
 
   defp resource_block(resource) do
-    sections =
-      [
-        resource_topics_block(resource),
-        resource_actions_block(resource)
-      ]
-      |> Enum.reject(&(&1 == ""))
-      |> Enum.join("\n")
-
-    "# resource: #{inspect(resource)}\n" <> sections
+    lines = resource |> BrokerConfig.grants() |> Enum.map(&grant_line/1)
+    Enum.join(["# resource: #{inspect(resource)}" | lines], "\n") <> "\n"
   end
 
-  defp resource_topics_block(resource) do
-    case BrokerConfig.topics(resource) do
-      [] ->
-        ""
+  # `user` blocks go last: a `user` line scopes every following `topic`
+  # line, while `pattern` lines are global wherever they appear.
+  defp backend_block(username) do
+    """
+    # backend: #{username}
+    user #{username}
+    topic readwrite #
+    """
+  end
 
-      topics ->
-        Enum.map_join(topics, "\n", &topic_lines(resource, &1)) <> "\n"
+  defp grant_line(%Grant{} = grant) do
+    "pattern #{mode(grant.access)} #{AshMqtt.Topic.render(grant.pattern, :mosquitto, grant.bind)}"
+  end
+
+  defp mode(:subscribe), do: "read"
+  defp mode(:publish), do: "write"
+  defp mode(:all), do: "readwrite"
+
+  defp validate_username!(username) do
+    if !is_binary(username) or username == "" or String.contains?(username, ["\n", "\r"]) do
+      raise ArgumentError,
+            "backend user must be a non-empty single-line string, got: #{inspect(username)}"
     end
   end
-
-  defp resource_actions_block(resource) do
-    case BrokerConfig.actions(resource) do
-      [] ->
-        ""
-
-      actions ->
-        # Actions are bidirectional from a topic-ACL perspective: requests come
-        # in (inbound) and replies go back if `reply: true`.
-        Enum.map_join(actions, "\n", &action_lines(resource, &1)) <> "\n"
-    end
-  end
-
-  defp topic_lines(resource, %Topic{} = topic) do
-    filter = AshMqtt.Topic.render(topic.pattern, :mosquitto)
-    acl = Info.effective_acl(resource, topic)
-    mode = direction_to_mode(topic.direction)
-    emit_acl_lines(filter, acl, mode)
-  end
-
-  defp action_lines(resource, %Action{topic: pattern, reply: reply?}) do
-    filter = AshMqtt.Topic.render(pattern, :mosquitto)
-    acl = Info.mqtt_acl!(resource)
-
-    base = emit_acl_lines(filter, acl, :readwrite)
-
-    if reply? do
-      base <>
-        "\n" <>
-        emit_acl_lines(filter <> "/reply/+", acl, :readwrite)
-    else
-      base
-    end
-  end
-
-  # `direction` translates to a single ACL mode for the device side.
-  defp direction_to_mode(:inbound), do: :read
-  defp direction_to_mode(:outbound), do: :write
-  defp direction_to_mode(:bidirectional), do: :readwrite
-  defp direction_to_mode(nil), do: :readwrite
-
-  defp emit_acl_lines(filter, :tenant_isolated, mode) do
-    "pattern #{mode_keyword(mode)} #{filter}"
-  end
-
-  defp emit_acl_lines(filter, :device_owned, mode) do
-    # Mosquitto's `pattern` form already substitutes %c; under
-    # device_owned we use the same template but additionally hint with a
-    # comment so operators reading the file see the intent.
-    "# device_owned (each %c only sees its own topics)\n" <>
-      "pattern #{mode_keyword(mode)} #{filter}"
-  end
-
-  # The public side uses a `pattern` line with every placeholder
-  # widened to `+`. A bare `topic` line outside a `user` block would
-  # only apply to anonymous clients, not to every authenticated one.
-  defp emit_acl_lines(filter, :public_subscribe, _mode) do
-    "pattern read #{public_filter(filter)}\n" <>
-      "pattern write #{filter}"
-  end
-
-  defp emit_acl_lines(filter, :public_publish, _mode) do
-    "pattern write #{public_filter(filter)}\n" <>
-      "pattern read #{filter}"
-  end
-
-  defp public_filter(filter) do
-    filter |> String.replace("%u", "+") |> String.replace("%c", "+")
-  end
-
-  defp mode_keyword(:read), do: "read"
-  defp mode_keyword(:write), do: "write"
-  defp mode_keyword(:readwrite), do: "readwrite"
 end

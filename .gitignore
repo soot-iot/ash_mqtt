@@ -19,3 +19,6 @@ erl_crash.dump
 
 # Dialyzer PLTs
 /priv/plts/
+
+# ACL rendered for the integration-test Mosquitto
+/docker/mosquitto/mosquitto.acl

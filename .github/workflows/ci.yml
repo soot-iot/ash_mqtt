@@ -60,17 +60,29 @@ jobs:
       - run: mix dialyzer --format github
 
   # Runs the `:integration`-tagged suite (test/integration/) against a
-  # real broker started from docker/docker-compose.yml.
+  # real broker from docker/docker-compose.yml. The brokers require
+  # authentication and enforce the authorization rules generated from
+  # the test fixture, see README "Integration tests".
   integration:
-    name: Integration tests (${{ matrix.broker }})
+    name: Integration tests (${{ matrix.name }})
     runs-on: ubuntu-24.04
     env:
       MIX_ENV: test
       MQTT_BROKER: ${{ matrix.broker }}
+      EMQX_IMAGE: ${{ matrix.emqx_image }}
     strategy:
       fail-fast: false
       matrix:
-        broker: [emqx, mosquitto]
+        include:
+          - name: emqx 6.3
+            broker: emqx
+            emqx_image: emqx/emqx:6.3.3
+          - name: emqx 5.10
+            broker: emqx
+            emqx_image: emqx/emqx:5.10.5
+          - name: mosquitto 2.1
+            broker: mosquitto
+            emqx_image: ""
 
     steps:
       - uses: actions/checkout@v7
@@ -91,8 +103,19 @@ jobs:
             mix-integration-${{ runner.os }}-${{ env.ELIXIR_VERSION }}-${{ env.OTP_VERSION }}-${{ hashFiles('**/mix.exs') }}-
 
       - run: mix deps.get
+      # Mosquitto loads its acl_file at start, so it is rendered before
+      # the broker comes up. EMQX gets its rules pushed over the REST
+      # API by the suite itself.
+      - name: Render the Mosquitto ACL file
+        run: >
+          mix ash_mqtt.gen.mosquitto_acl
+          --out docker/mosquitto/mosquitto.acl
+          --backend-user backend
+          --resource AshMqtt.Test.Fixtures.Thing
       - name: Start MQTT broker
-        run: docker compose -f docker/docker-compose.yml up -d --wait ${{ matrix.broker }}
+        run: |
+          if [ -z "$EMQX_IMAGE" ]; then unset EMQX_IMAGE; fi
+          docker compose -f docker/docker-compose.yml up -d --wait ${{ matrix.broker }}
       - run: mix test --only integration
       - name: Broker logs on failure
         if: failure()

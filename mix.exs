@@ -16,7 +16,7 @@ defmodule AshMqtt.MixProject do
       package: package(),
       aliases: aliases(),
       dialyzer: [
-        plt_add_apps: [:mix, :ex_unit, :public_key, :crypto, :ssl],
+        plt_add_apps: [:mix, :ex_unit, :public_key, :crypto, :ssl, :inets],
         plt_core_path: "priv/plts",
         plt_local_path: "priv/plts",
         list_unused_filters?: true
@@ -30,7 +30,7 @@ defmodule AshMqtt.MixProject do
 
   def application do
     [
-      extra_applications: [:logger]
+      extra_applications: [:logger, :inets, :ssl, :public_key]
     ]
   end
 
@@ -38,7 +38,7 @@ defmodule AshMqtt.MixProject do
   defp elixirc_paths(_), do: ["lib"]
 
   defp description do
-    "MQTT topic DSL for Ash resources, broker ACL generation, and an MQTT 5 runtime client."
+    "MQTT topics and actions for Ash resources: DSL, broker ACL generation for Mosquitto and EMQX, and an MQTT 5 runtime."
   end
 
   defp package do
@@ -53,10 +53,14 @@ defmodule AshMqtt.MixProject do
       format: "format --migrate",
       credo: "credo --strict",
       sobelow: "sobelow --config",
-      # GHSA-w4f7-4cxr-rv3c covers cowboy < 2.16.0 and gun < 2.4.0.
-      # mix_audit applies the cowboy range to gun as well and so flags
-      # gun 2.8.0 (pulled in by the optional emqtt dep), which is patched.
-      # Drop the ignore once mix_audit stops reporting it.
+      # GHSA-w4f7-4cxr-rv3c (CVE-2026-43966, header splitting through
+      # cowlib's structured-field encoder) lists two affected ranges:
+      # cowboy < 2.16.0 and gun < 2.4.0. mix_audit 2.1 checks every
+      # range of an advisory against each package it names, so it flags
+      # gun 2.8.0 (from the optional emqtt dep) for being < 2.16.0.
+      # gun 2.8.0 is outside gun's own range (< 2.4.0) and is not
+      # affected; cowboy is not a dependency. Drop the ignore once
+      # mix_audit matches ranges per package.
       "deps.audit": "deps.audit --ignore-advisory-ids GHSA-w4f7-4cxr-rv3c"
     ]
   end
@@ -70,8 +74,13 @@ defmodule AshMqtt.MixProject do
       # client. The DSL + broker-config generators don't need it.
       {:emqtt, "~> 1.16", optional: true},
       {:igniter, "~> 0.9", optional: true},
+      # Optional payload codecs, see AshMqtt.Payload.
+      {:cbor, "~> 1.0", optional: true},
+      {:arrow, github: "lawik/arrow", branch: "main", optional: true},
 
       # Dev / test
+      # SAT solver for the policies of the test fixtures.
+      {:simple_sat, "~> 0.1", only: [:test], runtime: false},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
       {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false},
       {:ex_doc, "~> 0.40", only: [:dev], runtime: false},

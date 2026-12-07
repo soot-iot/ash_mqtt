@@ -7,9 +7,11 @@ defmodule Mix.Tasks.AshMqtt.Gen.MosquittoAcl do
 
       mix ash_mqtt.gen.mosquitto_acl --out priv/broker/mosquitto.acl \\
                                     --resource MyApp.Device \\
-                                    --resource MyApp.Device.Shadow
+                                    --resource MyApp.Device.Shadow \\
+                                    --backend-user backend
 
-  Pass `--resource` once per resource. Modules must be loadable —
+  `--backend-user` (repeatable) names a username that gets
+  `readwrite #`. Pass `--resource` once per resource. Modules must be loadable —
   `Mix.Task.run("app.start")` is invoked for you.
 
   `--out` defaults to `mosquitto.acl` inside the directory configured as
@@ -19,7 +21,7 @@ defmodule Mix.Tasks.AshMqtt.Gen.MosquittoAcl do
 
   use Mix.Task
 
-  @switches [out: :string, resource: [:string, :keep]]
+  @switches [out: :string, resource: [:string, :keep], backend_user: [:string, :keep]]
 
   @impl Mix.Task
   def run(args) do
@@ -34,7 +36,13 @@ defmodule Mix.Tasks.AshMqtt.Gen.MosquittoAcl do
     end
 
     File.mkdir_p!(Path.dirname(out))
-    File.write!(out, AshMqtt.BrokerConfig.Mosquitto.render(resources))
+    backend_users = Keyword.get_values(opts, :backend_user)
+
+    File.write!(
+      out,
+      AshMqtt.BrokerConfig.Mosquitto.render(resources, backend_users: backend_users)
+    )
+
     Mix.shell().info("wrote #{out}")
   end
 

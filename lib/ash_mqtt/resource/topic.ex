@@ -22,7 +22,7 @@ defmodule AshMqtt.Resource.Topic do
   ]
 
   @type direction :: :inbound | :outbound | :bidirectional
-  @type payload_format :: :json | :cbor | :arrow_ipc | :protobuf | :opaque
+  @type payload_format :: :json | :cbor | :arrow_ipc | :opaque
   @type acl :: :tenant_isolated | :device_owned | :public_subscribe | :public_publish
 
   @type t :: %__MODULE__{

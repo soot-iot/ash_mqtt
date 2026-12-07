@@ -19,6 +19,14 @@ defmodule AshMqtt.Test.Fixtures.Device do
       accept []
       change set_attribute(:serial, expr(serial))
     end
+
+    action :read_config, :map do
+      argument :device_id, :string, allow_nil?: false
+
+      run fn input, _context ->
+        {:ok, %{device: input.arguments.device_id, sample_rate: 30}}
+      end
+    end
   end
 
   mqtt do
@@ -61,5 +69,6 @@ defmodule AshMqtt.Test.Fixtures.Domain do
 
     resource AshMqtt.Test.Fixtures.Device
     resource AshMqtt.Test.Fixtures.DeviceShadow
+    resource AshMqtt.Test.Fixtures.Thing
   end
 end

@@ -1,247 +1,203 @@
 defmodule AshMqtt.BrokerConfig.EMQX do
   @moduledoc """
-  Render an MQTT-enabled set of resources to a JSON bundle for EMQX.
+  Render an MQTT-enabled set of resources to an EMQX 5.x / 6.x
+  authorization rule file (`acl.conf`, the `file` authorization source).
 
-  Two artifacts are emitted, each as a list of JSON-encodable maps:
-  `acl` and `rules`. The `acl` entries describe the intended
-  authorization rules in this library's own shape; they are not a
-  request body for EMQX's authorization REST API, so the operator's
-  provisioning has to translate them for the authorization source in
-  use. The `rules` entries carry the `sql` / `name` / `description`
-  fields of an EMQX rule-engine rule, without actions.
+  Every grant from `AshMqtt.BrokerConfig.grants/1` becomes one rule
+  that applies to all clients and compares the topic against the
+  client's own username and client id through EMQX's topic
+  placeholders:
 
-  ## ACL rules (`acl`)
+      {allow, all, subscribe, ["tenants/${username}/devices/+/cmd"]}.
+      {allow, all, publish, ["tenants/${username}/devices/${clientid}/up"]}.
 
-  Each topic emits one EMQX authorization rule, keyed by username
-  (`${username}` = the cert CN convention). `direction:` controls
-  `action: subscribe | publish | all`. ACL kind:
+  The file ends with `{deny, all}.`, so a client gets nothing but what
+  the declarations grant. See `AshMqtt.BrokerConfig` for how policies
+  and directions turn into grants.
 
-    * `:tenant_isolated` — `${username}` and `${clientid}` substituted in
-      the topic; permission `:allow`.
-    * `:device_owned` — same but with a comment hint that operators
-      should also enforce `clientid_must_match_username` at the listener.
-    * `:public_subscribe`, `:public_publish` — split into two rules so
-      the public side and the tenant side can be expressed independently.
+  ## Loading it
 
-  ## Validation rules (`rules`)
+  The same text works both ways:
 
-  We emit one rule per topic or action whose payload format is neither
-  `:opaque` nor `:arrow_ipc`; the rule's body is `SELECT * FROM "<topic>"`.
-  It is a placeholder for payload validation: binding it to a schema
-  registry and attaching actions is operator-specific and not done here.
+    * as a file: mount it as `etc/acl.conf` (the default path of the
+      `file` source);
+    * over the REST API: `AshMqtt.BrokerConfig.EMQX.Api.push/2` (or
+      `mix ash_mqtt.push.emqx_acl`) replaces the `file` source's rules
+      cluster-wide in one request.
+
+  ## What the broker has to provide
+
+  The rules are only as good as the identity behind `${username}` and
+  `${clientid}`: enable an authenticator (anonymous clients would
+  otherwise match rules that have no placeholder) and make sure a
+  client cannot choose another tenant's username or another device's
+  client id (for example mutual TLS with `peer_cert_as_username` /
+  `peer_cert_as_clientid` on the listener).
+
+  EMQX 5.x substitutes placeholder values into the rule's topic filter
+  as they are, so a client that manages to authenticate with the
+  username or client id `+` would match every tenant's or device's
+  topics (EMQX 6.3 no longer does this). The file therefore starts
+  with two rules that deny everything to a client whose username or
+  client id contains `+`, `#` or `/`, which is also what Mosquitto does
+  for its `%u` / `%c` patterns.
+
+  If other authorization sources are meant to run after the file
+  source, pass `deny_unmatched: false` and set
+  `authorization.no_match = deny` in the broker instead.
+
+  ## Backend access
+
+  The process that serves actions and consumes device traffic needs
+  access across all tenants. Either mark its user as a superuser in the
+  authenticator, or name its username(s) in `:backend_users` to get an
+  `{allow, {username, "<name>"}, all, ["#"]}.` rule for each.
   """
 
   alias AshMqtt.BrokerConfig
-  alias AshMqtt.Resource.{Action, Info, Topic}
+  alias AshMqtt.BrokerConfig.Grant
+
+  @typedoc "One structured rule, as returned by `rules/2`."
+  @type rule :: %{
+          permission: :allow | :deny,
+          who: :all | {:username, String.t()} | {:username_re | :clientid_re, String.t()},
+          action: :publish | :subscribe | :all,
+          topics: [String.t()],
+          resource: module() | nil
+        }
 
   @doc """
-  Combined config bundle: `%{acl: [...], rules: [...]}`.
+  The rules as data, in the order they are written to the file.
 
-  ## Determinism
+  Rules are ordered by resource name, so the result does not depend on
+  the order the resources were passed in.
 
-  Both lists are sorted deterministically by content (ACL by
-  `{action, topic, username, clientid}`; rules by `name`) so the
-  output is byte-stable regardless of the order the operator passed
-  resources in. This is what makes the CI git-diff drift check
-  meaningful.
+  Options:
+
+    * `:backend_users` — usernames allowed everything (default `[]`).
+    * `:deny_unmatched` — end with a deny-all rule (default `true`).
+
+  The first two rules are always the identity guards described in the
+  module documentation.
   """
-  @spec render([module()], keyword()) :: %{acl: list(map()), rules: list(map())}
+  @spec rules([module()], keyword()) :: [rule()]
+  def rules(resources, opts \\ []) when is_list(resources) do
+    backend =
+      opts
+      |> Keyword.get(:backend_users, [])
+      |> Enum.map(fn username when is_binary(username) and username != "" ->
+        %{
+          permission: :allow,
+          who: {:username, username},
+          action: :all,
+          topics: ["#"],
+          resource: nil
+        }
+      end)
+
+    grants =
+      resources
+      |> Enum.sort_by(&inspect/1)
+      |> Enum.flat_map(&BrokerConfig.grants/1)
+      |> Enum.map(fn %Grant{} = grant ->
+        %{
+          permission: :allow,
+          who: :all,
+          action: grant.access,
+          topics: [AshMqtt.Topic.render(grant.pattern, :emqx, grant.bind)],
+          resource: grant.resource
+        }
+      end)
+
+    terminal =
+      if Keyword.get(opts, :deny_unmatched, true),
+        do: [%{permission: :deny, who: :all, action: :all, topics: ["#"], resource: nil}],
+        else: []
+
+    identity_guards() ++ backend ++ grants ++ terminal
+  end
+
+  @unsafe_identity "[+#/]"
+
+  defp identity_guards do
+    for who <- [:username_re, :clientid_re] do
+      %{
+        permission: :deny,
+        who: {who, @unsafe_identity},
+        action: :all,
+        topics: ["#"],
+        resource: nil
+      }
+    end
+  end
+
+  @doc """
+  Render the `acl.conf` text for a list of resources.
+
+  Takes the options of `rules/2`, plus `:header` to replace the
+  generated comment header. Output ends with a newline and is
+  byte-stable for a given set of resources.
+  """
+  @spec render([module()], keyword()) :: String.t()
   def render(resources, opts \\ []) when is_list(resources) do
-    %{
-      acl:
-        (Enum.flat_map(resources, &resource_acl/1) ++ Keyword.get(opts, :extra_acl, []))
-        |> sort_acl(),
-      rules:
-        (Enum.flat_map(resources, &resource_rules/1) ++ Keyword.get(opts, :extra_rules, []))
-        |> sort_rules()
-    }
+    header = Keyword.get(opts, :header, default_header(resources))
+
+    body =
+      resources
+      |> rules(opts)
+      |> Enum.chunk_by(&section/1)
+      |> Enum.map_join("\n", fn [first | _] = chunk ->
+        Enum.join([section_comment(first) | Enum.map(chunk, &rule_line/1)], "\n") <> "\n"
+      end)
+
+    header <> body
   end
 
-  @doc "Pretty-printed JSON of the bundle, ready to write to disk."
-  @spec to_json([module()], keyword()) :: String.t()
-  def to_json(resources, opts \\ []) do
-    resources
-    |> render(opts)
-    |> Jason.encode!(pretty: true)
+  defp default_header(resources) do
+    list = resources |> Enum.map(&inspect/1) |> Enum.sort() |> Enum.join(", ")
+
+    """
+    %% Generated by AshMqtt.BrokerConfig.EMQX.
+    %% Resources: #{list}
+    %% Edit the resource declarations, not this file.
+
+    """
   end
 
-  # ACL entries don't all have the same keys (some carry :username,
-  # some :clientid). Sort by the union of fields that affect intent,
-  # falling back to the rendered comment for tiebreaks.
-  defp sort_acl(acls) do
-    Enum.sort_by(acls, fn acl ->
-      {
-        Map.get(acl, :action, ""),
-        Map.get(acl, :topic, ""),
-        Map.get(acl, :username, ""),
-        Map.get(acl, :clientid, ""),
-        Map.get(acl, :permission, ""),
-        Map.get(acl, :comment, "")
-      }
-    end)
+  defp section(%{resource: nil, permission: :deny, who: {_, _}}), do: :guards
+  defp section(%{resource: nil, permission: :deny}), do: :terminal
+  defp section(%{resource: nil}), do: :backend
+  defp section(%{resource: resource}), do: resource
+
+  defp section_comment(%{resource: nil, permission: :deny, who: {_, _}}),
+    do: "%% identity values that would act as wildcards or extra topic levels"
+
+  defp section_comment(%{resource: nil, permission: :deny}), do: "%% everything else"
+  defp section_comment(%{resource: nil}), do: "%% backend"
+  defp section_comment(%{resource: resource}), do: "%% resource: #{inspect(resource)}"
+
+  defp rule_line(%{permission: :deny, who: :all, action: :all, topics: ["#"]}), do: "{deny, all}."
+
+  defp rule_line(rule) do
+    topics = Enum.map_join(rule.topics, ", ", &erl_string/1)
+    "{#{rule.permission}, #{who(rule.who)}, #{rule.action}, [#{topics}]}."
   end
 
-  # Rule names are namespaced by `inspect(resource).<suffix>`, so
-  # they're unique per (resource, topic-or-action) pair.
-  defp sort_rules(rules), do: Enum.sort_by(rules, &Map.get(&1, :name, ""))
+  defp who(:all), do: "all"
+  defp who({:username, username}), do: "{username, #{erl_string(username)}}"
+  defp who({:username_re, regex}), do: "{username, {re, #{erl_string(regex)}}}"
+  defp who({:clientid_re, regex}), do: "{clientid, {re, #{erl_string(regex)}}}"
 
-  defp resource_acl(resource) do
-    topics_acl = Enum.flat_map(BrokerConfig.topics(resource), &topic_acl(resource, &1))
-    actions_acl = Enum.flat_map(BrokerConfig.actions(resource), &action_acl(resource, &1))
-    topics_acl ++ actions_acl
+  # acl.conf is a file of Erlang terms; topics and usernames are Erlang
+  # strings.
+  defp erl_string(value) do
+    escaped =
+      value
+      |> String.replace("\\", "\\\\")
+      |> String.replace("\"", "\\\"")
+      |> String.replace("\n", "\\n")
+      |> String.replace("\r", "\\r")
+
+    "\"" <> escaped <> "\""
   end
-
-  defp resource_rules(resource) do
-    Enum.flat_map(BrokerConfig.topics(resource), &topic_rule(resource, &1)) ++
-      Enum.flat_map(BrokerConfig.actions(resource), &action_rule(resource, &1))
-  end
-
-  # ─── ACL ────────────────────────────────────────────────────────────────
-
-  defp topic_acl(resource, %Topic{} = topic) do
-    filter = AshMqtt.Topic.render(topic.pattern, :emqx)
-    acl = Info.effective_acl(resource, topic)
-    action_kind = direction_to_action(topic.direction)
-
-    rules_for_acl(acl, filter, action_kind, resource)
-  end
-
-  defp action_acl(resource, %Action{topic: pattern, reply: reply?}) do
-    filter = AshMqtt.Topic.render(pattern, :emqx)
-    acl = Info.mqtt_acl!(resource)
-
-    base = rules_for_acl(acl, filter, :all, resource)
-
-    if reply? do
-      base ++ rules_for_acl(acl, filter <> "/reply/+", :all, resource)
-    else
-      base
-    end
-  end
-
-  defp rules_for_acl(:tenant_isolated, filter, action_kind, resource) do
-    [
-      %{
-        permission: "allow",
-        action: action_atom_to_string(action_kind),
-        topic: filter,
-        username: "${username}",
-        comment: "tenant_isolated for #{inspect(resource)}"
-      }
-    ]
-  end
-
-  defp rules_for_acl(:device_owned, filter, action_kind, resource) do
-    [
-      %{
-        permission: "allow",
-        action: action_atom_to_string(action_kind),
-        topic: filter,
-        clientid: "${clientid}",
-        comment:
-          "device_owned for #{inspect(resource)} — pair with listener-level clientid_must_match_username"
-      }
-    ]
-  end
-
-  defp rules_for_acl(:public_subscribe, filter, _action_kind, resource) do
-    [
-      %{
-        permission: "allow",
-        action: "subscribe",
-        topic: filter,
-        username: "all",
-        comment: "public_subscribe (anyone) for #{inspect(resource)}"
-      },
-      %{
-        permission: "allow",
-        action: "publish",
-        topic: filter,
-        username: "${username}",
-        comment: "public_subscribe (only tenant publishes) for #{inspect(resource)}"
-      }
-    ]
-  end
-
-  defp rules_for_acl(:public_publish, filter, _action_kind, resource) do
-    [
-      %{
-        permission: "allow",
-        action: "publish",
-        topic: filter,
-        username: "all",
-        comment: "public_publish (anyone) for #{inspect(resource)}"
-      },
-      %{
-        permission: "allow",
-        action: "subscribe",
-        topic: filter,
-        username: "${username}",
-        comment: "public_publish (only tenant subscribes) for #{inspect(resource)}"
-      }
-    ]
-  end
-
-  defp direction_to_action(:inbound), do: :subscribe
-  defp direction_to_action(:outbound), do: :publish
-  defp direction_to_action(:bidirectional), do: :all
-  defp direction_to_action(nil), do: :all
-
-  defp action_atom_to_string(:subscribe), do: "subscribe"
-  defp action_atom_to_string(:publish), do: "publish"
-  defp action_atom_to_string(:all), do: "all"
-
-  # ─── Rules (validation hooks) ──────────────────────────────────────────
-
-  defp topic_rule(resource, %Topic{} = topic) do
-    case Info.effective_payload_format(resource, topic) do
-      :opaque ->
-        []
-
-      :arrow_ipc ->
-        # Arrow IPC validation isn't a broker concern — it's checked at
-        # the ingest endpoint. Skip the rule.
-        []
-
-      fmt ->
-        [validation_rule(resource, AshMqtt.Topic.render(topic.pattern, :emqx), fmt, topic.as)]
-    end
-  end
-
-  defp action_rule(resource, %Action{} = action) do
-    fmt = Info.effective_payload_format(resource, action)
-
-    case fmt do
-      :opaque ->
-        []
-
-      :arrow_ipc ->
-        []
-
-      _ ->
-        [validation_rule(resource, AshMqtt.Topic.render(action.topic, :emqx), fmt, action.name)]
-    end
-  end
-
-  defp validation_rule(resource, filter, payload_format, name) do
-    %{
-      name: rule_name(resource, name),
-      enable: true,
-      sql: ~s(SELECT * FROM "#{filter}"),
-      description:
-        "Schema-validate #{payload_format} payloads on #{filter} for #{inspect(resource)}",
-      metadata: %{
-        payload_format: Atom.to_string(payload_format),
-        resource: inspect(resource),
-        topic: filter
-      }
-    }
-  end
-
-  defp rule_name(resource, name) when is_atom(name) do
-    suffix = if is_nil(name), do: "topic", else: Atom.to_string(name)
-    inspect(resource) <> "." <> suffix
-  end
-
-  defp rule_name(resource, _), do: inspect(resource) <> ".topic"
 end

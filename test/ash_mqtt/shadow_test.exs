@@ -81,5 +81,45 @@ defmodule AshMqtt.ShadowTest do
         end
       end
     end
+
+    test "rejects a base without the placeholder the acl isolates on" do
+      assert_raise Spark.Error.DslError, ~r/`:tenant_id` placeholder/, fn ->
+        defmodule NoTenantBase do
+          use Ash.Resource,
+            domain: AshMqtt.Test.Fixtures.Domain,
+            data_layer: Ash.DataLayer.Ets,
+            extensions: [AshMqtt.Shadow]
+
+          attributes do
+            uuid_primary_key :id
+          end
+
+          mqtt_shadow do
+            base "devices/:device_id/shadow"
+          end
+        end
+      end
+    end
+
+    test "accepts a single-tenant base under :device_owned" do
+      defmodule SingleTenantShadow do
+        use Ash.Resource,
+          domain: AshMqtt.Test.Fixtures.Domain,
+          data_layer: Ash.DataLayer.Ets,
+          extensions: [AshMqtt.Shadow]
+
+        attributes do
+          uuid_primary_key :id
+        end
+
+        mqtt_shadow do
+          base "devices/:device_id/shadow"
+          acl :device_owned
+        end
+      end
+
+      out = AshMqtt.BrokerConfig.Mosquitto.render([SingleTenantShadow])
+      assert out =~ "pattern write devices/%c/shadow/reported\n"
+    end
   end
 end
