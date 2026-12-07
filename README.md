@@ -179,6 +179,11 @@ correlations. It runs on top of any module implementing the
 the DSL + broker-config generators don't pull it (and its
 `:quicer` C-NIF) into their build.
 
+Building `:emqtt` compiles the `:quicer` NIF (msquic) from source,
+which needs `cmake` and a C toolchain. With emqtt 1.16.2 / quicer
+0.2.15 that build works with GCC 13 (Ubuntu 24.04) and fails with
+GCC 15 (Ubuntu 26.04); CI is pinned to `ubuntu-24.04` for that reason.
+
 ## Not implemented
 
 * The DSL and the runtime are not connected. `action :name, topic: ...`
