@@ -12,9 +12,12 @@ env:
   OTP_VERSION: "29.1.3"
 
 jobs:
+  # Both build jobs are pinned to ubuntu-24.04: emqtt 1.16 depends on
+  # quicer 0.2.15, whose bundled msquic 2.3.8 does not compile with the
+  # GCC 15 of ubuntu-26.04 (-Werror=maybe-uninitialized in core/packet.h).
   test:
     name: Static checks and unit tests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     steps:
       - uses: actions/checkout@v7
@@ -60,7 +63,7 @@ jobs:
   # real broker started from docker/docker-compose.yml.
   integration:
     name: Integration tests (${{ matrix.broker }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     env:
       MIX_ENV: test
       MQTT_BROKER: ${{ matrix.broker }}
