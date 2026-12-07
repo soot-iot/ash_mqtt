@@ -8,25 +8,44 @@ defmodule AshMqtt.Runtime.Transport.Test do
   sends the inbound message to that pid as
   `{:ash_mqtt_msg, %Message{}}` — the same envelope the production
   transport uses, so the runtime client can't tell the difference.
+
+  ## Connect options (the client's `:transport_opts`)
+
+    * `:notify` — a pid that is sent `{:test_transport_connected,
+      transport}` on every connect, which is how a test gets hold of
+      the transport after a reconnect.
+    * `:connect` — a zero-arity function called on every connect;
+      return `:ok` or `{:error, reason}` to make the attempt fail.
+    * `:subscribe` — a one-arity function called with the filter on
+      every subscribe; return `:ok` or `{:error, reason}`.
+
+  `drop/2` simulates the loss of the connection.
   """
 
   @behaviour AshMqtt.Runtime.Transport
 
   alias AshMqtt.Runtime.Message
 
-  defstruct [:agent, :owner]
+  defstruct [:agent, :owner, :subscribe]
 
-  @type t :: %__MODULE__{agent: pid(), owner: pid()}
+  @type t :: %__MODULE__{agent: pid(), owner: pid(), subscribe: (String.t() -> term()) | nil}
 
   @impl true
-  def connect(_opts, owner) when is_pid(owner) do
-    {:ok, agent} =
-      Agent.start_link(fn ->
-        %{published: [], subscribed: MapSet.new(), unsubscribed: []}
-      end)
+  def connect(opts, owner) when is_pid(owner) do
+    with :ok <- hook(opts[:connect], []) do
+      {:ok, agent} =
+        Agent.start_link(fn ->
+          %{published: [], subscribed: MapSet.new(), unsubscribed: []}
+        end)
 
-    {:ok, %__MODULE__{agent: agent, owner: owner}}
+      transport = %__MODULE__{agent: agent, owner: owner, subscribe: opts[:subscribe]}
+      if pid = opts[:notify], do: send(pid, {:test_transport_connected, transport})
+      {:ok, transport}
+    end
   end
+
+  defp hook(nil, _args), do: :ok
+  defp hook(fun, args), do: apply(fun, args)
 
   @impl true
   def publish(%__MODULE__{agent: agent}, %Message{} = message) do
@@ -38,12 +57,12 @@ defmodule AshMqtt.Runtime.Transport.Test do
   end
 
   @impl true
-  def subscribe(%__MODULE__{agent: agent}, filter, _qos) do
-    Agent.update(agent, fn state ->
-      %{state | subscribed: MapSet.put(state.subscribed, filter)}
-    end)
-
-    :ok
+  def subscribe(%__MODULE__{agent: agent} = transport, filter, _qos) do
+    with :ok <- hook(transport.subscribe, [filter]) do
+      Agent.update(agent, fn state ->
+        %{state | subscribed: MapSet.put(state.subscribed, filter)}
+      end)
+    end
   end
 
   @impl true
@@ -61,7 +80,7 @@ defmodule AshMqtt.Runtime.Transport.Test do
 
   @impl true
   def disconnect(%__MODULE__{agent: agent}) do
-    Agent.stop(agent)
+    if Process.alive?(agent), do: Agent.stop(agent)
     :ok
   end
 
@@ -71,6 +90,13 @@ defmodule AshMqtt.Runtime.Transport.Test do
   @spec deliver(t(), Message.t()) :: :ok
   def deliver(%__MODULE__{owner: owner}, %Message{} = msg) do
     send(owner, {:ash_mqtt_msg, msg})
+    :ok
+  end
+
+  @doc "Simulate the broker connection going away."
+  @spec drop(t(), term()) :: :ok
+  def drop(%__MODULE__{owner: owner}, reason \\ :closed) do
+    send(owner, {:ash_mqtt_disconnect, reason})
     :ok
   end
 

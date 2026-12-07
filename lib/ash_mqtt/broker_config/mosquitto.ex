@@ -32,11 +32,24 @@ defmodule AshMqtt.BrokerConfig.Mosquitto do
   the client subscribes: a SUBSCRIBE to a topic the client may not read
   is acknowledged and then never receives anything.
 
+  For the same reason Mosquitto lets any client join a shared
+  subscription group (`$share/<group>/<filter>`): the client receives
+  nothing it may not read, but the messages the broker assigns to it
+  are not given to another member of the group. A device that
+  subscribes under the group of the backend's
+  `AshMqtt.Runtime.Listener`s can therefore make action requests go
+  unanswered. On Mosquitto give the listeners a `:share_group` that
+  devices do not know (a random string from the backend's
+  configuration), or run a single listener with `share_group: false`.
+  EMQX checks a shared subscription against the rules when the client
+  subscribes and refuses it.
+
   ## Backend access
 
   The process that serves actions and consumes device traffic needs
   access across all tenants. Name its username(s) in `:backend_users`
-  to get a `user` block with `topic readwrite #` for each.
+  to get a `user` block with `topic readwrite #` for each, which also
+  covers the listener's shared subscriptions.
   """
 
   alias AshMqtt.BrokerConfig

@@ -26,6 +26,9 @@ defmodule AshMqtt.Runtime.Listener do
     * `:tenant` — `(AshMqtt.Actor.t(), AshMqtt.Runtime.Message.t() -> term())`,
       the Ash tenant. By default the `:tenant_id` placeholder for a
       resource with multitenancy, `nil` otherwise.
+    * `:share_group` — name of the MQTT 5 shared-subscription group
+      the listener subscribes under (default `"ash_mqtt"`), or `false`
+      for ordinary subscriptions. See "Several listeners" below.
     * `:name` — GenServer name registration.
 
   ## How a message becomes an action call
@@ -73,8 +76,33 @@ defmodule AshMqtt.Runtime.Listener do
   cannot make the backend publish to a topic of its choosing.
 
   Each message is handled in its own task; there is no ordering
-  guarantee between messages. Every running listener handles every
-  message, so run one per broker.
+  guarantee between messages.
+
+  ## Several listeners
+
+  The listener subscribes with MQTT 5 shared subscriptions:
+  `$share/<share_group>/<action topic filter>`. Of all listeners that
+  use the same group on a broker (one per backend node, typically) the
+  broker picks one for each request, so an action runs once however
+  many nodes are up. Listeners with different groups each get every
+  request; so does every listener started with `share_group: false`.
+
+  The broker has to support shared subscriptions (EMQX and Mosquitto 2
+  do) and has to allow the listener's user the `$share/...`
+  subscription; the `:backend_users` rules of both ACL renderers do.
+
+  On Mosquitto, use a group name devices do not know: it lets any
+  client join a group, and although such a client receives nothing,
+  the requests assigned to it are lost. See
+  `AshMqtt.BrokerConfig.Mosquitto`.
+
+  ## Connection loss
+
+  The client reconnects and subscribes again by itself (see
+  `AshMqtt.Runtime.Client`), so a listener survives a broker restart;
+  requests published while it was away are not served. If the client
+  process dies the listener stops with it, so that a supervisor
+  restarts the pair.
   """
 
   use GenServer
@@ -110,15 +138,31 @@ defmodule AshMqtt.Runtime.Listener do
     end
   end
 
+  @default_share_group "ash_mqtt"
+
+  @doc "The shared-subscription group listeners use unless told otherwise."
+  @spec default_share_group() :: String.t()
+  def default_share_group, do: @default_share_group
+
   @impl true
   def init(opts) do
     resources = Keyword.fetch!(opts, :resources)
     handle_opts = Keyword.take(opts, [:actor, :tenant])
 
+    share =
+      case Keyword.get(opts, :share_group, @default_share_group) do
+        false -> nil
+        nil -> nil
+        group when is_binary(group) -> group
+      end
+
     with {:ok, client} <- fetch_client(opts),
          {:ok, tasks} <- Task.Supervisor.start_link(),
-         :ok <- subscribe_all(client, tasks, resources, handle_opts) do
-      {:ok, %{client: client, tasks: tasks}}
+         :ok <- subscribe_all(client, tasks, resources, share, handle_opts) do
+      # A client the listener started is linked to it. One it was given
+      # is not: without its subscriptions the listener serves nothing.
+      monitor = Process.monitor(GenServer.whereis(client) || self())
+      {:ok, %{client: client, tasks: tasks, monitor: monitor}}
     else
       {:error, reason} -> {:stop, reason}
     end
@@ -126,6 +170,13 @@ defmodule AshMqtt.Runtime.Listener do
 
   @impl true
   def handle_call(:client, _from, state), do: {:reply, state.client, state}
+
+  @impl true
+  def handle_info({:DOWN, monitor, :process, _pid, reason}, %{monitor: monitor} = state) do
+    {:stop, {:shutdown, {:client_down, reason}}, state}
+  end
+
+  def handle_info(_other, state), do: {:noreply, state}
 
   defp fetch_client(opts) do
     case Keyword.fetch(opts, :client) do
@@ -137,13 +188,15 @@ defmodule AshMqtt.Runtime.Listener do
     end
   end
 
-  defp subscribe_all(client, tasks, resources, handle_opts) do
+  defp subscribe_all(client, tasks, resources, share, handle_opts) do
     resources
     |> subscriptions()
     |> Enum.reduce_while(:ok, fn {filter, resource, action}, :ok ->
       handler = handler(client, tasks, resource, action, handle_opts)
 
-      case Client.dispatch(client, filter, handler, qos: Info.effective_qos(resource, action)) do
+      dispatch_opts = [qos: Info.effective_qos(resource, action), share: share]
+
+      case Client.dispatch(client, filter, handler, dispatch_opts) do
         :ok -> {:cont, :ok}
         {:error, reason} -> {:halt, {:error, {:subscribe_failed, filter, reason}}}
       end

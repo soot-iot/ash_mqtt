@@ -215,7 +215,10 @@ defmodule AshMqtt.Runtime.ListenerTest do
       {:ok, listener} = Listener.start_link(resources: [Thing], client: client)
       assert Listener.client(listener) == client
 
-      assert "tenants/+/devices/+/actions/register" in TestTransport.subscriptions(transport)
+      # a shared subscription, so that several listeners split the work
+      assert "$share/ash_mqtt/tenants/+/devices/+/actions/register" in TestTransport.subscriptions(
+               transport
+             )
 
       TestTransport.deliver(transport, request(:register, %{"label" => "via-listener"}))
 
@@ -233,7 +236,83 @@ defmodule AshMqtt.Runtime.ListenerTest do
         Listener.start_link(resources: [Device], transport: TestTransport, transport_opts: [])
 
       transport = :sys.get_state(Listener.client(listener)).transport
-      assert "tenants/+/devices/+/cmd/reboot" in TestTransport.subscriptions(transport)
+
+      assert "$share/ash_mqtt/tenants/+/devices/+/cmd/reboot" in TestTransport.subscriptions(
+               transport
+             )
+    end
+
+    test "share_group: names the group, false subscribes without sharing" do
+      for {option, expected} <- [
+            {"backend-eu", "$share/backend-eu/tenants/+/devices/+/cmd/reboot"},
+            {false, "tenants/+/devices/+/cmd/reboot"}
+          ] do
+        {:ok, listener} =
+          Listener.start_link(
+            resources: [Device],
+            transport: TestTransport,
+            transport_opts: [],
+            share_group: option
+          )
+
+        transport = :sys.get_state(Listener.client(listener)).transport
+        assert expected in TestTransport.subscriptions(transport)
+      end
+    end
+
+    test "an invalid share group fails the start" do
+      Process.flag(:trap_exit, true)
+
+      assert {:error, {:subscribe_failed, _filter, {:invalid_share_group, "a/b"}}} =
+               Listener.start_link(
+                 resources: [Device],
+                 transport: TestTransport,
+                 transport_opts: [],
+                 share_group: "a/b"
+               )
+    end
+
+    test "keeps serving after the client reconnected" do
+      {:ok, listener} =
+        Listener.start_link(
+          resources: [Thing],
+          transport: TestTransport,
+          transport_opts: [notify: self()],
+          reconnect: [initial: 10, max: 20]
+        )
+
+      assert_receive {:test_transport_connected, first}
+      TestTransport.drop(first)
+      assert_receive {:test_transport_connected, second}, 1_000
+
+      assert eventually(fn -> Client.connected?(Listener.client(listener)) end)
+
+      assert "$share/ash_mqtt/tenants/+/devices/+/actions/register" in TestTransport.subscriptions(
+               second
+             )
+
+      TestTransport.deliver(second, request(:register, %{"label" => "after-reconnect"}))
+      reply = await_published(second)
+      assert %{"ok" => true} = Jason.decode!(reply.payload)
+    end
+
+    test "stops when a client it was given dies" do
+      Process.flag(:trap_exit, true)
+      {:ok, client} = Client.start_link(transport: TestTransport, transport_opts: [])
+      {:ok, listener} = Listener.start_link(resources: [Thing], client: client)
+      ref = Process.monitor(listener)
+
+      Process.exit(client, :kill)
+
+      assert_receive {:DOWN, ^ref, :process, ^listener, {:shutdown, {:client_down, :killed}}}
+    end
+  end
+
+  defp eventually(fun, attempts \\ 100) do
+    cond do
+      fun.() -> true
+      attempts == 0 -> false
+      true -> Process.sleep(10) && eventually(fun, attempts - 1)
     end
   end
 

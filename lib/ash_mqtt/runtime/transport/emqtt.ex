@@ -22,8 +22,18 @@ defmodule AshMqtt.Runtime.Transport.EMQTT do
         ]
       ], self())
 
-  Every option is forwarded to `:emqtt.start_link/1`. The runtime adds
-  `msg_handler` for inbound delivery to the owning process.
+  Every option is forwarded to `:emqtt.start_link/1`, except
+  `:reconnect`, which is forced to `0`: `AshMqtt.Runtime.Client` does
+  the reconnecting (it also has to subscribe again, which `:emqtt`
+  would not). The runtime adds `msg_handler` for inbound delivery to
+  the owning process.
+
+  `:connect_timeout` (seconds) defaults to #{4} here instead of
+  `:emqtt`'s 60: the client is not responsive while a connect attempt
+  is under way.
+
+  The `:emqtt` process is linked to the owner and exits when the
+  connection ends; that exit is the disconnect notification.
   """
 
   @behaviour AshMqtt.Runtime.Transport
@@ -31,6 +41,11 @@ defmodule AshMqtt.Runtime.Transport.EMQTT do
   alias AshMqtt.Runtime.Message
 
   defstruct [:pid]
+
+  # Seconds. The client connects from inside its own process, so a
+  # connect attempt must end before callers of the client give up on
+  # it (5 s); `:emqtt` alone would wait 60 s.
+  @connect_timeout 4
 
   @type t :: %__MODULE__{pid: pid()}
 
@@ -44,19 +59,24 @@ defmodule AshMqtt.Runtime.Transport.EMQTT do
   end
 
   defp do_connect(opts, owner) do
-    handler = %{
-      publish: fn props -> send(owner, {:ash_mqtt_msg, from_emqtt(props)}) end,
-      disconnected: fn reason -> send(owner, {:ash_mqtt_disconnect, reason}) end
-    }
+    handler = %{publish: fn props -> send(owner, {:ash_mqtt_msg, from_emqtt(props)}) end}
 
     opts =
       opts
       |> Keyword.put_new(:proto_ver, :v5)
+      |> Keyword.put_new(:connect_timeout, @connect_timeout)
+      |> Keyword.put(:reconnect, 0)
       |> Keyword.put(:msg_handler, handler)
 
-    with {:ok, pid} <- :emqtt.start_link(opts),
-         {:ok, _} <- :emqtt.connect(pid) do
-      {:ok, %__MODULE__{pid: pid}}
+    with {:ok, pid} <- :emqtt.start_link(opts) do
+      try do
+        case :emqtt.connect(pid) do
+          {:ok, _properties} -> {:ok, %__MODULE__{pid: pid}}
+          {:error, _} = err -> err
+        end
+      catch
+        :exit, reason -> {:error, reason}
+      end
     end
   end
 
@@ -96,8 +116,15 @@ defmodule AshMqtt.Runtime.Transport.EMQTT do
 
   @impl true
   def disconnect(%__MODULE__{pid: pid}) do
-    _ = :emqtt.disconnect(pid)
-    :ok
+    Process.unlink(pid)
+
+    try do
+      _ = :emqtt.disconnect(pid)
+      :ok
+    catch
+      # already gone
+      :exit, _ -> :ok
+    end
   end
 
   # ─── helpers ──────────────────────────────────────────────────────────

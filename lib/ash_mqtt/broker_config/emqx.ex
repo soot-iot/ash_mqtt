@@ -51,7 +51,11 @@ defmodule AshMqtt.BrokerConfig.EMQX do
   The process that serves actions and consumes device traffic needs
   access across all tenants. Either mark its user as a superuser in the
   authenticator, or name its username(s) in `:backend_users` to get an
-  `{allow, {username, "<name>"}, all, ["#"]}.` rule for each.
+  `{allow, {username, "<name>"}, all, ["#"]}.` rule for each. EMQX
+  authorizes a shared subscription (`$share/<group>/<filter>`, which
+  `AshMqtt.Runtime.Listener` uses) by its `<filter>`, so that rule
+  covers it, and a device cannot join the listeners' group because the
+  rules give it no subscription to the action topics.
   """
 
   alias AshMqtt.BrokerConfig

@@ -70,6 +70,8 @@ jobs:
       MIX_ENV: test
       MQTT_BROKER: ${{ matrix.broker }}
       EMQX_IMAGE: ${{ matrix.emqx_image }}
+      # Lets the suite restart the broker to test reconnecting.
+      MQTT_BROKER_RESTART_CMD: docker compose -f docker/docker-compose.yml restart ${{ matrix.broker }}
     strategy:
       fail-fast: false
       matrix:

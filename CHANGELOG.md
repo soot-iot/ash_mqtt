@@ -20,6 +20,15 @@ the project adheres to semantic versioning.
   `reply_pattern/1`; `AshMqtt.Resource.Info.commands/1`, `command/2`
   and `effective_reply_format/2`.
 - Payload format `:empty` (a zero-byte body), for commands.
+- `AshMqtt.Runtime.Client` reconnects with exponential backoff when the
+  connection drops and restores its `dispatch/4` subscriptions
+  (`:reconnect` option, `connected?/1`). `AshMqtt.Runtime.Listener`
+  keeps serving across a broker restart, and stops when a client it
+  was given dies.
+- Shared subscriptions: `share:` option of
+  `AshMqtt.Runtime.Client.dispatch/4`; `AshMqtt.Runtime.Listener`
+  subscribes under `$share/<share_group>/...` so several listeners run
+  each request once.
 - `AshMqtt.Runtime.Listener` serves declared actions: it subscribes to
   the action topics, turns each message into a call of the Ash action
   (topic placeholders as trusted input, `AshMqtt.Actor` as actor,
@@ -66,6 +75,19 @@ the project adheres to semantic versioning.
   granted when the topic's `direction` includes it.
 - Action topics are publish-only for devices and `<topic>/reply/+` is
   subscribe-only (both were read-write).
+- **`AshMqtt.Runtime.Listener` subscribes with shared subscriptions by
+  default** (group `"ash_mqtt"`). Pass `share_group: false` for the
+  previous behaviour. On Mosquitto pick a group name devices do not
+  know, see `AshMqtt.BrokerConfig.Mosquitto`.
+- A lost connection no longer takes the client process down: it
+  reconnects. `publish/4`, `invoke/3` and `dispatch/4` return
+  `{:error, :disconnected}` in the meantime. `reconnect: false` stops
+  the client with `{:shutdown, {:disconnected, reason}}`.
+- `AshMqtt.Runtime.Transport`: a transport reports a lost connection
+  with `{:ash_mqtt_disconnect, reason}` or through the exit of the
+  linked process under `:pid` in its state; `disconnect/1` must accept
+  a connection that is already gone. The EMQTT transport forces
+  `reconnect: 0` on `:emqtt` and defaults `connect_timeout` to 4 s.
 - Two actions or commands of a resource can no longer share a name
   (per kind) or a topic pattern; both are compile errors.
 - Compile-time validation: an `action` must name an Ash action of the

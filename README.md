@@ -257,6 +257,13 @@ children = [
 * `:create`, `:read` and generic actions are called directly. `:update`
   and `:destroy` first fetch the record by primary key, taken from the
   topic variables or the payload.
+* Listeners subscribe with MQTT 5 shared subscriptions
+  (`$share/<share_group>/<filter>`, group `"ash_mqtt"` unless
+  `share_group:` says otherwise), so with a listener on every backend
+  node each request still runs once. `share_group: false` subscribes
+  without sharing. On Mosquitto set `share_group:` to a string devices
+  do not know: Mosquitto lets any client join a group, and requests it
+  assigns to a client that may not read them are dropped.
 * With `reply: true` the result goes to the request's response topic
   (which must be `<request topic>/reply/<id>`) as
   `{"ok": true, "result": ...}` or
@@ -339,6 +346,20 @@ A subscription the broker refuses is
 acknowledged with a failure code is
 `{:error, {:publish_refused, reason_code}}`.
 
+`dispatch/4` takes `share: "group"` for an MQTT 5 shared subscription.
+
+When the connection drops, the client connects again (first retry
+after 500 ms, doubling up to 30 s; `reconnect: [initial: ms, max: ms]`)
+and restores every `dispatch/4` subscription, so listeners and
+`AshMqtt.Runtime.subscribe/5` handlers keep working across a broker
+restart. While it is down, `publish/4`, `invoke/3` and `dispatch/4`
+return `{:error, :disconnected}`, as do `invoke/3` calls that were
+waiting; nothing is queued, and what was published to the client's
+topics in the meantime is not delivered later unless you configure a
+persistent session in `transport_opts`. `connected?/1` tells which
+state it is in. `reconnect: false` makes the client stop instead, for
+a supervisor to restart.
+
 `:emqtt` is an `optional: true` dependency — operators who only use
 the DSL + broker-config generators don't pull it (and its
 `:quicer` C-NIF) into their build.
@@ -350,11 +371,9 @@ GCC 15 (Ubuntu 26.04); CI is pinned to `ubuntu-24.04` for that reason.
 
 ## Limits
 
-* The client does not reconnect. When the connection drops it logs and
-  stays down; supervise it (and the listener) so a restart
-  re-subscribes.
-* Every running listener handles every message. Run one per broker;
-  there is no shared-subscription support.
+* Nothing is buffered while the client is disconnected, and by default
+  each connection is a fresh MQTT session: requests published while
+  no listener was connected are not served later.
 * The shadow extension declares topics (and their broker rules); it
   does not compute deltas or store shadow state.
 * `desired_attributes` / `reported_attributes` are descriptive only.

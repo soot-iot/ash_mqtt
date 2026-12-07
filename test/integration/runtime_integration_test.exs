@@ -38,6 +38,10 @@ defmodule AshMqtt.Runtime.IntegrationTest do
   defp start_client!(ctx, extra \\ []) do
     # The brokers require authentication; this suite is about the
     # client, so it connects as the backend user, which may use any topic.
+    # `:reconnect` is an option of the client, everything else in
+    # `extra` goes to the transport.
+    {client_opts, extra} = Keyword.split(extra, [:reconnect])
+
     transport_opts =
       ctx.endpoint
       |> BrokerEnv.connect_opts(BrokerEnv.backend(), "ash_mqtt_test_" <> BrokerEnv.rand_hex())
@@ -45,12 +49,11 @@ defmodule AshMqtt.Runtime.IntegrationTest do
 
     {:ok, client} =
       Client.start_link(
-        transport: EMQTTTransport,
-        transport_opts: transport_opts
+        [transport: EMQTTTransport, transport_opts: transport_opts] ++ client_opts
       )
 
     ExUnit.Callbacks.on_exit(fn ->
-      if Process.alive?(client), do: GenServer.stop(client, :normal, 1_000)
+      BrokerEnv.stop(client)
     end)
 
     client
@@ -294,6 +297,107 @@ defmodule AshMqtt.Runtime.IntegrationTest do
 
       assert Process.alive?(server)
       assert Process.alive?(caller)
+    end
+  end
+
+  describe "connection loss" do
+    defp await(fun, attempts \\ 300) do
+      cond do
+        fun.() -> :ok
+        attempts == 0 -> flunk("condition not met in time")
+        true -> Process.sleep(100) && await(fun, attempts - 1)
+      end
+    end
+
+    test "reconnects after the broker dropped the connection and subscribes again", ctx do
+      Process.flag(:trap_exit, true)
+      clientid = "ash_mqtt_reconnect_" <> BrokerEnv.rand_hex()
+      client = start_client!(ctx, clientid: clientid, reconnect: [initial: 100, max: 1_000])
+      publisher = start_client!(ctx)
+      test = self()
+      topic = "#{ctx.prefix}/reconnect"
+
+      :ok = Client.dispatch(client, topic, &send(test, {:got, &1.payload}))
+
+      :ok =
+        Client.dispatch(client, "#{ctx.prefix}/shared/+", &send(test, {:shared, &1.payload}),
+          share: "g"
+        )
+
+      :ok = Client.publish(publisher, topic, "before", qos: 1)
+      assert_receive {:got, "before"}, 5_000
+
+      BrokerEnv.take_over!(ctx.endpoint, BrokerEnv.backend(), clientid)
+      await(fn -> not Client.connected?(client) end)
+      await(fn -> Client.connected?(client) end)
+
+      :ok = Client.publish(publisher, topic, "after", qos: 1)
+      :ok = Client.publish(publisher, "#{ctx.prefix}/shared/x", "shared-after", qos: 1)
+      assert_receive {:got, "after"}, 5_000
+      assert_receive {:shared, "shared-after"}, 5_000
+
+      # and the client is fully usable again
+      :ok = Client.dispatch(publisher, "#{ctx.prefix}/echo", fn msg -> {:reply, msg.payload} end)
+
+      assert {:ok, %Message{payload: "ping"}} =
+               Client.invoke(client, "#{ctx.prefix}/echo", payload: "ping")
+    end
+
+    test "a pending invoke is released when the connection drops", ctx do
+      Process.flag(:trap_exit, true)
+      clientid = "ash_mqtt_reconnect_" <> BrokerEnv.rand_hex()
+      client = start_client!(ctx, clientid: clientid, reconnect: [initial: 100, max: 1_000])
+
+      pending =
+        Task.async(fn -> Client.invoke(client, "#{ctx.prefix}/nobody", timeout: 20_000) end)
+
+      Process.sleep(300)
+      BrokerEnv.take_over!(ctx.endpoint, BrokerEnv.backend(), clientid)
+
+      assert Task.await(pending, 10_000) == {:error, :disconnected}
+    end
+
+    test "reconnect: false stops the client when the connection drops", ctx do
+      Process.flag(:trap_exit, true)
+      clientid = "ash_mqtt_reconnect_" <> BrokerEnv.rand_hex()
+      client = start_client!(ctx, clientid: clientid, reconnect: false)
+
+      BrokerEnv.take_over!(ctx.endpoint, BrokerEnv.backend(), clientid)
+      assert_receive {:EXIT, ^client, {:shutdown, {:disconnected, _reason}}}, 5_000
+    end
+
+    # Needs MQTT_BROKER_RESTART_CMD (see AshMqtt.Test.BrokerEnv.restart_broker!/0);
+    # passes without doing anything when it is not set.
+    @tag timeout: 180_000
+    test "survives a broker restart: backs off while it is down, then serves again", ctx do
+      client = start_client!(ctx, reconnect: [initial: 200, max: 2_000])
+      test = self()
+      topic = "#{ctx.prefix}/restart"
+      :ok = Client.dispatch(client, topic, &send(test, {:got, &1.payload}))
+
+      case BrokerEnv.restart_broker!() do
+        :skip ->
+          :ok
+
+        :ok ->
+          BrokerEnv.await_broker!(ctx.endpoint, 60_000)
+
+          # A connection made after the restart publishes until the
+          # message arrives through the restored subscription.
+          publisher = start_client!(ctx)
+
+          await(fn ->
+            _ = Client.publish(publisher, topic, "after-restart", qos: 1)
+
+            receive do
+              {:got, "after-restart"} -> true
+            after
+              400 -> false
+            end
+          end)
+
+          assert Client.connected?(client)
+      end
     end
   end
 end

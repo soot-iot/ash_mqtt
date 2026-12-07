@@ -269,6 +269,53 @@ defmodule AshMqtt.Test.BrokerEnv do
     end
   end
 
+  @doc """
+  Make the broker drop the connection of `clientid`: a second client
+  connects with the same client id, which makes the broker disconnect
+  the first one (MQTT session takeover). The second client then goes
+  away when the first one reconnects and takes the id back.
+
+  The caller must trap exits; the intruding client is linked to it.
+  """
+  @spec take_over!(endpoint(), String.t(), String.t()) :: :ok
+  def take_over!(endpoint, username, clientid) do
+    opts = endpoint |> connect_opts(username, clientid) |> Keyword.put(:proto_ver, :v5)
+    {:ok, pid} = :emqtt.start_link(opts)
+    {:ok, _} = :emqtt.connect(pid)
+    :ok
+  end
+
+  @doc """
+  Restart the broker, if the environment says how: `MQTT_BROKER_RESTART_CMD`
+  is a shell command that restarts the broker under test (for the
+  compose stack: `docker compose -f docker/docker-compose.yml restart
+  emqx`). Returns `:skip` when it is not set.
+  """
+  @spec restart_broker!() :: :ok | :skip
+  def restart_broker! do
+    case System.get_env("MQTT_BROKER_RESTART_CMD") do
+      cmd when cmd in [nil, ""] ->
+        :skip
+
+      cmd ->
+        {output, status} = System.shell(cmd, stderr_to_stdout: true)
+        if status != 0, do: raise("#{cmd} failed (#{status}): #{output}")
+        :ok
+    end
+  end
+
+  @doc """
+  Stop a client or listener from an `on_exit` callback. The process is
+  linked to the test process and may be going down already.
+  """
+  @spec stop(pid()) :: :ok
+  def stop(pid) do
+    if Process.alive?(pid), do: GenServer.stop(pid, :normal, 5_000)
+    :ok
+  catch
+    :exit, _ -> :ok
+  end
+
   @doc "Random hex string for unique clientids / topic prefixes per test."
   @spec rand_hex(pos_integer()) :: String.t()
   def rand_hex(bytes \\ 6),

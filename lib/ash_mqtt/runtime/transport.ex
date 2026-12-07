@@ -24,6 +24,21 @@ defmodule AshMqtt.Runtime.Transport do
   Whether a broker reports an unauthorized publish at all is up to the
   broker (Mosquitto and EMQX's default `deny_action = ignore` may drop
   it silently).
+
+  ## Losing the connection
+
+  A transport does not reconnect; the client does, by calling
+  `c:connect/2` again (see `AshMqtt.Runtime.Client`). The transport has
+  to tell the owner that the connection is gone, in one of two ways:
+
+    * send it `{:ash_mqtt_disconnect, reason}`, or
+    * keep the connection in a process linked to the owner and put that
+      process in the transport state under the key `:pid` (a map or
+      struct); the owner traps exits and takes the exit of that process
+      as the loss of the connection.
+
+  `c:disconnect/1` is also called for a connection that is already
+  gone and must not raise for it.
   """
 
   alias AshMqtt.Runtime.Message

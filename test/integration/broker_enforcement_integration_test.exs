@@ -51,7 +51,7 @@ defmodule AshMqtt.BrokerEnforcementIntegrationTest do
         transport_opts: BrokerEnv.connect_opts(ctx.endpoint, username, clientid)
       )
 
-    on_exit(fn -> if Process.alive?(client), do: GenServer.stop(client, :normal, 1_000) end)
+    on_exit(fn -> BrokerEnv.stop(client) end)
     client
   end
 
@@ -260,7 +260,7 @@ defmodule AshMqtt.BrokerEnforcementIntegrationTest do
   describe "actions served by AshMqtt.Runtime.Listener" do
     setup ctx do
       {:ok, listener} = Listener.start_link(resources: [Thing], client: ctx.backend)
-      on_exit(fn -> if Process.alive?(listener), do: GenServer.stop(listener, :normal, 1_000) end)
+      on_exit(fn -> BrokerEnv.stop(listener) end)
       :ok
     end
 
@@ -364,6 +364,170 @@ defmodule AshMqtt.BrokerEnforcementIntegrationTest do
 
       assert {:ok, things} = Ash.read(Thing, authorize?: false)
       refute Enum.any?(things, &(&1.label == "forged"))
+    end
+  end
+
+  describe "several listeners" do
+    # One backend node: its own connection and listener. The `:actor`
+    # hook reports which node ran the action.
+    defp start_node!(ctx, name, opts) do
+      test = self()
+      client = connect!(ctx, "backend", "#{name}-#{ctx.d1}")
+
+      {:ok, listener} =
+        Listener.start_link(
+          [
+            resources: [Thing],
+            client: client,
+            actor: fn actor, _message ->
+              send(test, {:ran_on, name})
+              actor
+            end
+          ] ++ opts
+        )
+
+      on_exit(fn -> BrokerEnv.stop(listener) end)
+      listener
+    end
+
+    defp register_many(ctx, count) do
+      device = connect!(ctx, "acme", ctx.d1)
+      vars = %{tenant_id: "acme", device_id: ctx.d1}
+
+      for n <- 1..count do
+        label = "#{ctx.d1}-#{n}"
+
+        assert {:ok, %{"label" => ^label}} =
+                 Runtime.call(device, Thing, :register, vars, %{"label" => label})
+
+        label
+      end
+    end
+
+    defp runs(acc \\ %{}) do
+      receive do
+        {:ran_on, name} -> runs(Map.update(acc, name, 1, &(&1 + 1)))
+      after
+        500 -> acc
+      end
+    end
+
+    defp records_per_label(labels) do
+      {:ok, things} = Ash.read(Thing, authorize?: false)
+      counts = Enum.frequencies_by(things, & &1.label)
+      Map.new(labels, &{&1, Map.get(counts, &1, 0)})
+    end
+
+    test "listeners in one share group run each request once between them", ctx do
+      start_node!(ctx, :node_a, [])
+      start_node!(ctx, :node_b, [])
+
+      labels = register_many(ctx, 20)
+
+      ran = runs()
+      assert Map.get(ran, :node_a, 0) + Map.get(ran, :node_b, 0) == 20
+      # the broker spreads the requests, it does not pick one favourite
+      assert Map.get(ran, :node_a, 0) > 0
+      assert Map.get(ran, :node_b, 0) > 0
+      assert labels |> records_per_label() |> Map.values() |> Enum.uniq() == [1]
+    end
+
+    test "without sharing every listener runs every request", ctx do
+      start_node!(ctx, :node_a, share_group: false)
+      start_node!(ctx, :node_b, share_group: false)
+
+      labels = register_many(ctx, 5)
+
+      assert runs() == %{node_a: 5, node_b: 5}
+      assert labels |> records_per_label() |> Map.values() |> Enum.uniq() == [2]
+    end
+
+    test "listeners in different groups each get every request", ctx do
+      start_node!(ctx, :node_a, share_group: "group-a")
+      start_node!(ctx, :node_b, share_group: "group-b")
+
+      register_many(ctx, 5)
+      assert runs() == %{node_a: 5, node_b: 5}
+    end
+
+    # EMQX authorizes a shared subscription like a plain one, when the
+    # client subscribes. Mosquitto accepts any subscription and checks
+    # the ACL on delivery: a device that joins the group gets nothing,
+    # but the requests the broker assigns to it are lost. That is why
+    # the Mosquitto documentation asks for a group name devices do not
+    # know.
+    test "a device that joins the listeners' share group gets no requests", ctx do
+      start_node!(ctx, :node_a, [])
+      device = connect!(ctx, "acme", ctx.d1)
+      thief = connect!(ctx, "acme", ctx.d2)
+      test = self()
+
+      for filter <- [
+            "tenants/+/devices/+/actions/register",
+            "tenants/acme/devices/#{ctx.d1}/actions/register"
+          ] do
+        _ =
+          Client.dispatch(thief, filter, fn msg -> send(test, {:stolen, msg.topic}) end,
+            share: Listener.default_share_group()
+          )
+      end
+
+      vars = %{tenant_id: "acme", device_id: ctx.d1}
+
+      results =
+        for n <- 1..6 do
+          Runtime.call(device, Thing, :register, vars, %{"label" => "s#{n}"}, timeout: 1_000)
+        end
+
+      served = Enum.count(results, &match?({:ok, _}, &1))
+      assert runs() == %{node_a: served}
+      refute_received {:stolen, _}
+
+      case ctx.endpoint.broker do
+        :emqx -> assert served == 6
+        :mosquitto -> assert served in 1..6
+      end
+    end
+
+    test "on Mosquitto a share group devices do not know is not disturbed", ctx do
+      group = "backend-" <> BrokerEnv.rand_hex(16)
+      start_node!(ctx, :node_a, share_group: group)
+      start_node!(ctx, :node_b, share_group: group)
+      thief = connect!(ctx, "acme", ctx.d2)
+
+      _ =
+        Client.dispatch(thief, "tenants/+/devices/+/actions/register", fn _ -> :ok end,
+          share: Listener.default_share_group()
+        )
+
+      labels = register_many(ctx, 10)
+      assert labels |> records_per_label() |> Map.values() |> Enum.uniq() == [1]
+    end
+
+    test "a listener serves again after its connection was dropped", ctx do
+      Process.flag(:trap_exit, true)
+      clientid = "node-" <> ctx.d1
+
+      {:ok, listener} =
+        Listener.start_link(
+          resources: [Thing],
+          transport: EMQTTTransport,
+          transport_opts: BrokerEnv.connect_opts(ctx.endpoint, "backend", clientid),
+          reconnect: [initial: 100, max: 1_000]
+        )
+
+      on_exit(fn -> BrokerEnv.stop(listener) end)
+      device = connect!(ctx, "acme", ctx.d1)
+      vars = %{tenant_id: "acme", device_id: ctx.d1}
+
+      assert {:ok, _} = Runtime.call(device, Thing, :register, vars, %{"label" => "before"})
+
+      BrokerEnv.take_over!(ctx.endpoint, "backend", clientid)
+      assert eventually(fn -> not Client.connected?(Listener.client(listener)) end)
+      assert eventually(fn -> Client.connected?(Listener.client(listener)) end)
+
+      assert {:ok, %{"label" => "after"}} =
+               Runtime.call(device, Thing, :register, vars, %{"label" => "after"})
     end
   end
 
