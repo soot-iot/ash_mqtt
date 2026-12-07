@@ -1,10 +1,14 @@
 defmodule AshMqtt.BrokerConfig.EMQX.Api do
   @moduledoc """
-  Load a rendered `acl.conf` (`AshMqtt.BrokerConfig.EMQX.render/2`) into
-  a running EMQX 5.x / 6.x through its REST API.
+  Load generated configuration into a running EMQX 5.x / 6.x through
+  its REST API. Every request uses HTTP basic auth with an EMQX API key
+  and secret.
 
-  The rules go into the `file` authorization source, whose content EMQX
-  replaces as a whole and distributes to the cluster:
+  ## Authorization rules
+
+  A rendered `acl.conf` (`AshMqtt.BrokerConfig.EMQX.render/2`) goes into
+  the `file` authorization source, whose content EMQX replaces as a
+  whole and distributes to the cluster (`push/2`):
 
     1. `PUT /api/v5/authorization/sources/file` with
        `{"type": "file", "enable": true, "rules": "<acl.conf text>"}`.
@@ -12,17 +16,39 @@ defmodule AshMqtt.BrokerConfig.EMQX.Api do
     2. Only when that answers `404` (the broker has no `file` source):
        `POST /api/v5/authorization/sources` with the same body.
 
-  Both requests use HTTP basic auth with an EMQX API key and secret.
-
   `update_request/1` and `create_request/1` describe the two requests as
-  data, for callers that bring their own HTTP client. `push/2` performs
-  them with OTP's `:httpc`.
+  data, for callers that bring their own HTTP client.
+
+  ## HTTP authenticator
+
+  The authenticator from `AshMqtt.BrokerConfig.EMQX.Auth.authenticator/1`
+  goes into the global authentication chain (`push_authenticator/2`):
+
+    1. `PUT /api/v5/authentication/password_based%3Ahttp` with the
+       authenticator. EMQX answers `204`.
+    2. Only when that answers `404` (the chain has no HTTP
+       authenticator): `POST /api/v5/authentication` with the same
+       body. EMQX answers `200` and appends it to the chain.
+    3. `PUT /api/v5/authentication/password_based%3Ahttp/position/front`
+       moves it to the front of the chain, before the built-in
+       database authenticator. EMQX answers `204`.
+
+  `authenticator_requests/1` describes the three requests as data.
+
+  Between steps 2 and 3 a new authenticator is last in the chain for a
+  moment; that only delays its effect and lets nobody in who was kept
+  out before.
+
+  `push/2` and `push_authenticator/2` perform the requests with OTP's
+  `:httpc`.
   """
 
   @source_path "/api/v5/authorization/sources/file"
   @sources_path "/api/v5/authorization/sources"
 
-  @type request :: %{method: :put | :post, path: String.t(), body: map()}
+  @authenticators_path "/api/v5/authentication"
+
+  @type request :: %{method: :put | :post, path: String.t(), body: map() | nil}
 
   @doc "The JSON body (as a map) that carries the rules."
   @spec source_body(String.t()) :: map()
@@ -83,6 +109,69 @@ defmodule AshMqtt.BrokerConfig.EMQX.Api do
   defp error({:ok, status, body}), do: {:error, {:http_error, status, body}}
   defp error({:error, reason}), do: {:error, {:transport_error, reason}}
 
+  @doc """
+  The requests that install an HTTP authenticator
+  (`AshMqtt.BrokerConfig.EMQX.Auth.authenticator/1`) at the front of
+  the authentication chain: `:update`, `:create` (only sent when the
+  update answers `404`) and `:move_to_front`.
+  """
+  @spec authenticator_requests(map()) :: %{
+          update: request(),
+          create: request(),
+          move_to_front: request()
+        }
+  def authenticator_requests(authenticator) when is_map(authenticator) do
+    id = URI.encode_www_form(AshMqtt.BrokerConfig.EMQX.Auth.authenticator_id())
+
+    %{
+      update: %{method: :put, path: @authenticators_path <> "/" <> id, body: authenticator},
+      create: %{method: :post, path: @authenticators_path, body: authenticator},
+      move_to_front: %{
+        method: :put,
+        path: @authenticators_path <> "/" <> id <> "/position/front",
+        body: nil
+      }
+    }
+  end
+
+  @doc """
+  Install the HTTP authenticator in a broker's global authentication
+  chain, or replace the one that is there, and move it to the front.
+
+  Takes the options of `push/2`. Returns `{:ok, :updated}` or
+  `{:ok, :created}`, or an error as `push/2` does (EMQX reports an
+  authenticator it does not accept as `400`).
+  """
+  @spec push_authenticator(map(), keyword()) ::
+          {:ok, :updated | :created}
+          | {:error, {:http_error, pos_integer(), String.t()} | {:transport_error, term()}}
+  def push_authenticator(authenticator, opts) when is_map(authenticator) and is_list(opts) do
+    request_fun = Keyword.get(opts, :request_fun, &httpc_request/2)
+    requests = authenticator_requests(authenticator)
+
+    outcome =
+      case request_fun.(requests.update, opts) do
+        {:ok, status, _body} when status in 200..299 ->
+          {:ok, :updated}
+
+        {:ok, 404, _body} ->
+          case request_fun.(requests.create, opts) do
+            {:ok, status, _body} when status in 200..299 -> {:ok, :created}
+            other -> error(other)
+          end
+
+        other ->
+          error(other)
+      end
+
+    with {:ok, _} <- outcome do
+      case request_fun.(requests.move_to_front, opts) do
+        {:ok, status, _body} when status in 200..299 -> outcome
+        other -> error(other)
+      end
+    end
+  end
+
   @doc false
   @spec httpc_request(%{method: atom(), path: String.t()}, keyword()) ::
           {:ok, pos_integer(), String.t()} | {:error, term()}
@@ -96,9 +185,10 @@ defmodule AshMqtt.BrokerConfig.EMQX.Api do
     headers = [{~c"authorization", ~c"Basic " ++ String.to_charlist(Base.encode64(credentials))}]
 
     http_request =
-      case request[:body] do
-        nil -> {url, headers}
-        body -> {url, headers, ~c"application/json", Jason.encode!(body)}
+      case {request[:body], method} do
+        {nil, method} when method in [:put, :post] -> {url, headers, ~c"application/json", ""}
+        {nil, _method} -> {url, headers}
+        {body, _method} -> {url, headers, ~c"application/json", Jason.encode!(body)}
       end
 
     timeout = Keyword.get(opts, :timeout, 15_000)

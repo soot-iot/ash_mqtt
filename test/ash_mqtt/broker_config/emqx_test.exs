@@ -2,7 +2,7 @@ defmodule AshMqtt.BrokerConfig.EMQXTest do
   use ExUnit.Case, async: true
 
   alias AshMqtt.BrokerConfig.EMQX
-  alias AshMqtt.BrokerConfig.EMQX.Api
+  alias AshMqtt.BrokerConfig.EMQX.{Api, Auth}
   alias AshMqtt.Test.Fixtures.{Device, DeviceShadow, Thing}
 
   describe "rules/2" do
@@ -215,6 +215,248 @@ defmodule AshMqtt.BrokerConfig.EMQXTest do
 
       assert {:error, {:transport_error, :econnrefused}} =
                Api.push(@acl, request_fun: fn _, _ -> {:error, :econnrefused} end)
+    end
+
+    test "describes the authenticator requests" do
+      authn = Auth.authenticator(url: "http://backend/mqtt/auth", secret: "s")
+
+      assert Api.authenticator_requests(authn) == %{
+               update: %{
+                 method: :put,
+                 path: "/api/v5/authentication/password_based%3Ahttp",
+                 body: authn
+               },
+               create: %{method: :post, path: "/api/v5/authentication", body: authn},
+               move_to_front: %{
+                 method: :put,
+                 path: "/api/v5/authentication/password_based%3Ahttp/position/front",
+                 body: nil
+               }
+             }
+    end
+
+    test "push_authenticator/2 updates the authenticator and moves it to the front" do
+      test = self()
+      authn = Auth.authenticator(url: "http://backend/mqtt/auth", secret: "s")
+
+      request_fun = fn request, _opts ->
+        send(test, {:request, request.method, request.path})
+        {:ok, 204, ""}
+      end
+
+      assert {:ok, :updated} = Api.push_authenticator(authn, request_fun: request_fun)
+      assert_received {:request, :put, "/api/v5/authentication/password_based%3Ahttp"}
+
+      assert_received {:request, :put,
+                       "/api/v5/authentication/password_based%3Ahttp/position/front"}
+
+      refute_received {:request, _, _}
+    end
+
+    test "push_authenticator/2 creates the authenticator when the chain has none" do
+      test = self()
+      authn = Auth.authenticator(url: "http://backend/mqtt/auth", secret: "s")
+
+      request_fun = fn
+        %{method: :put, path: "/api/v5/authentication/password_based%3Ahttp"}, _ ->
+          {:ok, 404, ""}
+
+        %{method: :post, path: "/api/v5/authentication", body: ^authn}, _ ->
+          {:ok, 200, "{}"}
+
+        %{method: :put, path: path}, _ ->
+          send(test, {:moved, path})
+          {:ok, 204, ""}
+      end
+
+      assert {:ok, :created} = Api.push_authenticator(authn, request_fun: request_fun)
+      assert_received {:moved, "/api/v5/authentication/password_based%3Ahttp/position/front"}
+    end
+
+    test "push_authenticator/2 reports rejections, also of the move" do
+      authn = Auth.authenticator(url: "http://backend/mqtt/auth")
+
+      assert {:error, {:http_error, 400, "bad"}} =
+               Api.push_authenticator(authn, request_fun: fn _, _ -> {:ok, 400, "bad"} end)
+
+      assert {:error, {:http_error, 500, "boom"}} =
+               Api.push_authenticator(authn,
+                 request_fun: fn
+                   %{path: "/api/v5/authentication/password_based%3Ahttp"}, _ -> {:ok, 204, ""}
+                   _, _ -> {:ok, 500, "boom"}
+                 end
+               )
+
+      assert {:error, {:transport_error, :econnrefused}} =
+               Api.push_authenticator(authn, request_fun: fn _, _ -> {:error, :econnrefused} end)
+    end
+  end
+
+  describe "identity: :certificate" do
+    test "binds :device_id to the certificate's common name, the tenant to the username" do
+      out = EMQX.render([Thing], identity: :certificate)
+
+      assert out =~
+               ~s({allow, all, publish, ["tenants/${username}/devices/${cert_common_name}/telemetry"]}.)
+
+      # :tenant_isolated rules have no device to bind
+      assert out =~ ~s({allow, all, all, ["tenants/${username}/devices/+/presence"]}.)
+      refute out =~ ~s(${clientid})
+      # the guards on username and client id stay
+      assert out =~ ~s({deny, {clientid, {re, "[+#/]"}}, all, ["#"]}.)
+    end
+
+    test "is not the default, and other values are refused" do
+      refute EMQX.render([Thing]) =~ "cert_common_name"
+      assert EMQX.render([Thing]) == EMQX.render([Thing], identity: :credentials)
+
+      assert_raise ArgumentError, ~r/:identity/, fn ->
+        EMQX.render([Thing], identity: :tls)
+      end
+    end
+  end
+
+  describe "Auth" do
+    test "authenticator/1 is an HTTP authenticator with the documented request" do
+      assert Auth.authenticator(url: "http://backend:4000/mqtt/auth", secret: "s3cret") == %{
+               mechanism: "password_based",
+               backend: "http",
+               enable: true,
+               method: "post",
+               url: "http://backend:4000/mqtt/auth",
+               headers: %{
+                 "content-type" => "application/json",
+                 "authorization" => "Bearer s3cret"
+               },
+               body: %{
+                 clientid: "${clientid}",
+                 username: "${username}",
+                 cert_common_name: "${cert_common_name}",
+                 cert_subject: "${cert_subject}",
+                 peerhost: "${peerhost}"
+               },
+               request_timeout: "5s"
+             }
+
+      assert Auth.authenticator_id() == "password_based:http"
+    end
+
+    test "authenticator/1 options: headers, timeout, TLS to the backend" do
+      authn =
+        Auth.authenticator(
+          url: "https://backend/mqtt/auth",
+          headers: %{"X-Broker-Secret" => "abc"},
+          request_timeout: "2s",
+          ssl: %{cacertfile: "/etc/emqx/certs/backend-ca.pem"}
+        )
+
+      assert authn.headers == %{
+               "content-type" => "application/json",
+               "x-broker-secret" => "abc"
+             }
+
+      assert authn.request_timeout == "2s"
+
+      assert authn.ssl == %{
+               enable: true,
+               verify: "verify_peer",
+               cacertfile: "/etc/emqx/certs/backend-ca.pem"
+             }
+
+      refute Map.has_key?(Auth.authenticator(url: "http://backend/x"), :ssl)
+    end
+
+    test "authenticator/1 refuses a missing or odd URL and secrets with line breaks" do
+      assert_raise ArgumentError, ~r/:url/, fn -> Auth.authenticator([]) end
+      assert_raise ArgumentError, ~r/:url/, fn -> Auth.authenticator(url: "backend/auth") end
+      assert_raise ArgumentError, ~r/:url/, fn -> Auth.authenticator(url: "ftp://backend/") end
+
+      assert_raise ArgumentError, ~r/:secret/, fn ->
+        Auth.authenticator(url: "http://b/x", secret: "a\r\nx-evil: 1")
+      end
+
+      assert_raise ArgumentError, ~r/:secret/, fn ->
+        Auth.authenticator(url: "http://b/x", secret: "")
+      end
+    end
+
+    test "render/1 gives the chain in order and a listener that requires a certificate" do
+      out =
+        Auth.render(
+          url: "http://backend:4000/mqtt/auth",
+          secret: "s3cret",
+          listener: [cacertfile: "/certs/device-ca.pem"]
+        )
+
+      assert out == """
+             ## Generated by AshMqtt.BrokerConfig.EMQX.Auth.
+             ## Devices authenticate with a TLS client certificate; the backend
+             ## checks that client id and username belong to that certificate.
+
+             ## Authentication chain. Order matters: the HTTP authenticator
+             ## decides for every client that presents a certificate and answers
+             ## "ignore" for the others, which then go to the built-in database
+             ## (backend users).
+             authentication = [
+               {
+                 mechanism = "password_based"
+                 backend = "http"
+                 enable = true
+                 method = "post"
+                 url = "http://backend:4000/mqtt/auth"
+                 headers {
+                   authorization = "Bearer s3cret"
+                   "content-type" = "application/json"
+                 }
+                 body {
+                   clientid = "${clientid}"
+                   username = "${username}"
+                   cert_common_name = "${cert_common_name}"
+                   cert_subject = "${cert_subject}"
+                   peerhost = "${peerhost}"
+                 }
+                 request_timeout = "5s"
+               },
+               {
+                 mechanism = "password_based"
+                 backend = "built_in_database"
+                 user_id_type = "username"
+               }
+             ]
+
+             ## The listener devices connect to. A client that presents no
+             ## certificate, or one the CA in cacertfile did not issue, does not get
+             ## past the TLS handshake. Do not offer devices a listener without
+             ## these two settings.
+             listeners.ssl.default {
+               bind = "0.0.0.0:8883"
+               ssl_options {
+                 cacertfile = "/certs/device-ca.pem"
+                 certfile = "/etc/emqx/certs/server.pem"
+                 keyfile = "/etc/emqx/certs/server.key"
+                 verify = "verify_peer"
+                 fail_if_no_peer_cert = true
+               }
+             }
+             """
+    end
+
+    test "render/1 can leave out the listener and the built-in database" do
+      out = Auth.render(url: "http://b/x", listener: false, built_in_database: false)
+      refute out =~ "listeners."
+      refute out =~ "built_in_database"
+
+      named = Auth.render(url: "http://b/x", listener: [name: "devices", bind: "0.0.0.0:8884"])
+      assert named =~ "listeners.ssl.devices {\n  bind = \"0.0.0.0:8884\""
+
+      assert_raise ArgumentError, ~r/listener :name/, fn ->
+        Auth.render(url: "http://b/x", listener: [name: "a b"])
+      end
+    end
+
+    test "render/1 escapes strings" do
+      out = Auth.render(url: "http://b/x", secret: ~s(a"b\\c), listener: false)
+      assert out =~ ~S(authorization = "Bearer a\"b\\c")
     end
   end
 end

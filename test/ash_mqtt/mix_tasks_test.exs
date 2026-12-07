@@ -170,4 +170,153 @@ defmodule AshMqtt.MixTasksTest do
       end
     end
   end
+
+  describe "--identity certificate" do
+    test "mix ash_mqtt.gen.emqx_acl binds the certificate's common name" do
+      out = Path.join(@tmp, "emqx_acl.conf")
+
+      Mix.Tasks.AshMqtt.Gen.EmqxAcl.run([
+        "--out",
+        out,
+        "--identity",
+        "certificate",
+        "--resource",
+        "AshMqtt.Test.Fixtures.Thing"
+      ])
+
+      assert File.read!(out) =~ "devices/${cert_common_name}/telemetry"
+
+      assert_raise Mix.Error, ~r/--identity/, fn ->
+        Mix.Tasks.AshMqtt.Gen.EmqxAcl.run([
+          "--out",
+          out,
+          "--identity",
+          "tls",
+          "--resource",
+          "AshMqtt.Test.Fixtures.Thing"
+        ])
+      end
+    end
+
+    test "mix ash_mqtt.gen.mosquitto_acl fails on tenant-wide declarations, writing nothing" do
+      out = Path.join(@tmp, "mosquitto.acl")
+
+      args = [
+        "--out",
+        out,
+        "--identity",
+        "certificate",
+        "--resource",
+        "AshMqtt.Test.Fixtures.Thing"
+      ]
+
+      assert_raise Mix.Error, ~r/cannot enforce these grants/, fn ->
+        Mix.Tasks.AshMqtt.Gen.MosquittoAcl.run(args)
+      end
+
+      refute File.exists?(out)
+
+      Mix.Tasks.AshMqtt.Gen.MosquittoAcl.run(["--omit-unenforceable" | args])
+      body = File.read!(out)
+      assert body =~ "pattern write tenants/+/devices/%u/telemetry"
+      assert body =~ "# not enforceable without a tenant identity, left out"
+    end
+  end
+
+  describe "mix ash_mqtt.gen.emqx_auth" do
+    test "writes the authentication chain and the listener" do
+      out = Path.join(@tmp, "emqx_auth.hocon")
+
+      Mix.Tasks.AshMqtt.Gen.EmqxAuth.run([
+        "--out",
+        out,
+        "--auth-url",
+        "https://backend.example.com/mqtt/auth",
+        "--secret",
+        "s3cret",
+        "--cacertfile",
+        "/certs/ca.pem",
+        "--listener",
+        "devices"
+      ])
+
+      body = File.read!(out)
+      assert body =~ ~s(url = "https://backend.example.com/mqtt/auth")
+      assert body =~ ~s(authorization = "Bearer s3cret")
+      assert body =~ ~s(cert_common_name = "${cert_common_name}")
+      assert body =~ "listeners.ssl.devices {"
+      assert body =~ ~s(cacertfile = "/certs/ca.pem")
+      assert body =~ "fail_if_no_peer_cert = true"
+    end
+
+    test "--no-listener leaves the listener out; URL and secret are required" do
+      out = Path.join(@tmp, "emqx_auth.hocon")
+
+      Mix.Tasks.AshMqtt.Gen.EmqxAuth.run([
+        "--out",
+        out,
+        "--auth-url",
+        "http://backend/mqtt/auth",
+        "--secret",
+        "s",
+        "--no-listener"
+      ])
+
+      refute File.read!(out) =~ "listeners."
+
+      if is_nil(System.get_env("EMQX_AUTH_URL")) do
+        assert_raise Mix.Error, ~r/--auth-url/, fn ->
+          Mix.Tasks.AshMqtt.Gen.EmqxAuth.run(["--out", out, "--secret", "s"])
+        end
+      end
+
+      if is_nil(System.get_env("EMQX_AUTH_SECRET")) do
+        assert_raise Mix.Error, ~r/--secret/, fn ->
+          Mix.Tasks.AshMqtt.Gen.EmqxAuth.run(["--out", out, "--auth-url", "http://b/x"])
+        end
+      end
+
+      assert_raise Mix.Error, ~r/:url/, fn ->
+        Mix.Tasks.AshMqtt.Gen.EmqxAuth.run(["--out", out, "--auth-url", "nope", "--secret", "s"])
+      end
+    end
+  end
+
+  describe "mix ash_mqtt.push.emqx_auth" do
+    test "--dry-run prints the requests without the secret and contacts nothing" do
+      Mix.Tasks.AshMqtt.Push.EmqxAuth.run([
+        "--auth-url",
+        "http://backend/mqtt/auth",
+        "--secret",
+        "s3cret-value",
+        "--url",
+        "http://emqx:18083",
+        "--dry-run"
+      ])
+
+      assert_received {:mix_shell, :info, [message]}
+      assert message =~ "DRY RUN, would send to http://emqx:18083"
+      assert message =~ "PUT /api/v5/authentication/password_based%3Ahttp\n"
+      assert message =~ "POST /api/v5/authentication on 404"
+      assert message =~ "PUT /api/v5/authentication/password_based%3Ahttp/position/front"
+      assert message =~ ~s("cert_common_name":"${cert_common_name}")
+      refute message =~ "s3cret-value"
+    end
+
+    test "raises when API credentials are missing or the broker is unreachable" do
+      args = ["--auth-url", "http://backend/mqtt/auth", "--secret", "s"]
+
+      if is_nil(System.get_env("EMQX_API_KEY")) do
+        assert_raise Mix.Error, ~r/--api-key/, fn ->
+          Mix.Tasks.AshMqtt.Push.EmqxAuth.run(args)
+        end
+      end
+
+      assert_raise Mix.Error, ~r/could not reach EMQX/, fn ->
+        Mix.Tasks.AshMqtt.Push.EmqxAuth.run(
+          args ++ ["--url", "http://127.0.0.1:1", "--api-key", "k", "--api-secret", "s"]
+        )
+      end
+    end
+  end
 end

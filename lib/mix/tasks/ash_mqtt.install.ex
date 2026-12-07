@@ -101,6 +101,11 @@ if Code.ensure_loaded?(Igniter) do
       Mount the ACL file into your Mosquitto container; mount the EMQX
       file as `etc/acl.conf` or load it into a running broker with
       `mix ash_mqtt.push.emqx_acl`.
+
+      These rules only isolate devices if the broker checks the username
+      and client id a device claims. For devices with TLS client
+      certificates see `mix help ash_mqtt.gen.emqx_auth` (EMQX) and the
+      `--identity certificate` option of `mix ash_mqtt.gen.mosquitto_acl`.
       """)
     end
   end
