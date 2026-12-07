@@ -11,6 +11,10 @@ defmodule Mix.Tasks.AshMqtt.Gen.MosquittoAcl do
 
   Pass `--resource` once per resource. Modules must be loadable —
   `Mix.Task.run("app.start")` is invoked for you.
+
+  `--out` defaults to `mosquitto.acl` inside the directory configured as
+  `config :ash_mqtt, broker_config_dir: ...` (`priv/broker` when unset;
+  `mix ash_mqtt.install` writes that config).
   """
 
   use Mix.Task
@@ -22,7 +26,7 @@ defmodule Mix.Tasks.AshMqtt.Gen.MosquittoAcl do
     Mix.Task.run("app.start")
     {opts, _} = OptionParser.parse!(args, strict: @switches)
 
-    out = Keyword.fetch!(opts, :out)
+    out = Keyword.get_lazy(opts, :out, &default_out/0)
     resources = opts |> Keyword.get_values(:resource) |> Enum.map(&load_module/1)
 
     if resources == [] do
@@ -32,6 +36,12 @@ defmodule Mix.Tasks.AshMqtt.Gen.MosquittoAcl do
     File.mkdir_p!(Path.dirname(out))
     File.write!(out, AshMqtt.BrokerConfig.Mosquitto.render(resources))
     Mix.shell().info("wrote #{out}")
+  end
+
+  defp default_out do
+    :ash_mqtt
+    |> Application.get_env(:broker_config_dir, "priv/broker")
+    |> Path.join("mosquitto.acl")
   end
 
   defp load_module(name) do

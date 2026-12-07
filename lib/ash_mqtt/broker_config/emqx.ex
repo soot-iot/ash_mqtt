@@ -1,13 +1,16 @@
 defmodule AshMqtt.BrokerConfig.EMQX do
   @moduledoc """
-  Render an MQTT-enabled set of resources to EMQX REST-API-shaped JSON.
+  Render an MQTT-enabled set of resources to a JSON bundle for EMQX.
 
-  Two artifacts are emitted, each as a JSON-encodable map (or list of
-  maps). Operators feed them to `POST /api/v5/authorization/sources` and
-  `POST /api/v5/rules` respectively, or write them to disk and import via
-  the EMQX dashboard's bulk import.
+  Two artifacts are emitted, each as a list of JSON-encodable maps:
+  `acl` and `rules`. The `acl` entries describe the intended
+  authorization rules in this library's own shape; they are not a
+  request body for EMQX's authorization REST API, so the operator's
+  provisioning has to translate them for the authorization source in
+  use. The `rules` entries carry the `sql` / `name` / `description`
+  fields of an EMQX rule-engine rule, without actions.
 
-  ## ACL rules (`acl/0`)
+  ## ACL rules (`acl`)
 
   Each topic emits one EMQX authorization rule, keyed by username
   (`${username}` = the cert CN convention). `direction:` controls
@@ -20,13 +23,12 @@ defmodule AshMqtt.BrokerConfig.EMQX do
     * `:public_subscribe`, `:public_publish` — split into two rules so
       the public side and the tenant side can be expressed independently.
 
-  ## Validation rules (`rules/0`)
+  ## Validation rules (`rules`)
 
-  EMQX's rule engine can attach payload validation hooks. We emit one
-  rule per topic with a non-`:opaque` payload format; the rule's body is
-  a SQL-shaped string `SELECT * FROM "<topic>" WHERE …` that schema
-  registries hook into. The exact registry binding is operator-specific;
-  the rule shape is what's stable.
+  We emit one rule per topic or action whose payload format is neither
+  `:opaque` nor `:arrow_ipc`; the rule's body is `SELECT * FROM "<topic>"`.
+  It is a placeholder for payload validation: binding it to a schema
+  registry and attaching actions is operator-specific and not done here.
   """
 
   alias AshMqtt.BrokerConfig

@@ -1,5 +1,5 @@
 defmodule Mix.Tasks.AshMqtt.Gen.EmqxConfig do
-  @shortdoc "Render EMQX REST-API JSON for ACL + rules from Ash resources"
+  @shortdoc "Render the EMQX ACL + rules JSON bundle from Ash resources"
 
   @moduledoc """
   Render the EMQX configuration bundle (`{acl, rules}`) for a list of
@@ -9,9 +9,12 @@ defmodule Mix.Tasks.AshMqtt.Gen.EmqxConfig do
                                   --resource MyApp.Device \\
                                   --resource MyApp.Device.Shadow
 
-  Pushing the bundle to a live EMQX node is a separate operator step:
-  `POST /api/v5/authorization/sources` for `acl`, `POST /api/v5/rules`
-  for `rules`.
+  `--out` defaults to `emqx.json` inside the directory configured as
+  `config :ash_mqtt, broker_config_dir: ...` (`priv/broker` when unset;
+  `mix ash_mqtt.install` writes that config).
+
+  Pushing the bundle to a live EMQX node is a separate operator step;
+  see `AshMqtt.BrokerConfig.EMQX` for what the two lists contain.
   """
 
   use Mix.Task
@@ -23,7 +26,7 @@ defmodule Mix.Tasks.AshMqtt.Gen.EmqxConfig do
     Mix.Task.run("app.start")
     {opts, _} = OptionParser.parse!(args, strict: @switches)
 
-    out = Keyword.fetch!(opts, :out)
+    out = Keyword.get_lazy(opts, :out, &default_out/0)
     resources = opts |> Keyword.get_values(:resource) |> Enum.map(&load_module/1)
 
     if resources == [] do
@@ -33,6 +36,12 @@ defmodule Mix.Tasks.AshMqtt.Gen.EmqxConfig do
     File.mkdir_p!(Path.dirname(out))
     File.write!(out, AshMqtt.BrokerConfig.EMQX.to_json(resources))
     Mix.shell().info("wrote #{out}")
+  end
+
+  defp default_out do
+    :ash_mqtt
+    |> Application.get_env(:broker_config_dir, "priv/broker")
+    |> Path.join("emqx.json")
   end
 
   defp load_module(name) do

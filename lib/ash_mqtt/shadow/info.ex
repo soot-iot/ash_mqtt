@@ -46,7 +46,12 @@ defmodule AshMqtt.Shadow.Info do
       retain = mqtt_shadow_retain!(resource)
       fmt = mqtt_shadow_payload_format!(resource)
       acl = mqtt_shadow_acl!(resource)
-      as = safe_get(:as, resource)
+
+      as =
+        case mqtt_shadow_as(resource) do
+          {:ok, value} -> value
+          :error -> nil
+        end
 
       for {suffix, direction} <- @suffix_directions do
         %Topic{
@@ -64,37 +69,10 @@ defmodule AshMqtt.Shadow.Info do
     end
   end
 
-  @doc """
-  Convenience: combined topics from the `mqtt` and `mqtt_shadow`
-  sections, deduped by pattern.
-  """
-  @spec all_topics(module()) :: [Topic.t()]
-  def all_topics(resource) do
-    base_topics =
-      if function_exported?(AshMqtt.Resource.Info, :topics, 1) do
-        try do
-          AshMqtt.Resource.Info.topics(resource)
-        rescue
-          _ -> []
-        end
-      else
-        []
-      end
-
-    Enum.uniq_by(base_topics ++ topics(resource), & &1.pattern)
-  end
-
-  defp shadow_as(nil, suffix), do: String.to_atom("shadow_" <> suffix)
-
-  defp shadow_as(as, suffix) when is_atom(as),
-    do: String.to_atom(Atom.to_string(as) <> "_" <> suffix)
-
-  defp safe_get(option, resource) do
-    case apply(__MODULE__, :"mqtt_shadow_#{option}", [resource]) do
-      {:ok, value} -> value
-      _ -> nil
-    end
-  rescue
-    _ -> nil
+  # `as` is a DSL-declared atom and `suffix` one of the four fixed
+  # shadow suffixes, so the set of atoms is bounded.
+  # sobelow_skip ["DOS.StringToAtom"]
+  defp shadow_as(as, suffix) do
+    String.to_atom(Atom.to_string(as || :shadow) <> "_" <> suffix)
   end
 end

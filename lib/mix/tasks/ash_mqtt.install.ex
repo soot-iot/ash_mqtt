@@ -14,13 +14,13 @@ defmodule Mix.Tasks.AshMqtt.Install.Docs do
     #{short_doc()}
 
     Imports the `ash_mqtt` formatter rules, creates the `priv/broker/`
-    output directory used by `mix soot.broker.gen_config`, and wires the
-    `:broker_config_dir` application config so the generator knows where
-    to write the rendered broker artifacts. Composed by `mix soot.install`;
-    can also be run standalone.
+    output directory, and sets `config :ash_mqtt, broker_config_dir:`,
+    which `mix ash_mqtt.gen.mosquitto_acl` and
+    `mix ash_mqtt.gen.emqx_config` use as their default output location.
+    Composed by `mix soot.install`; can also be run standalone.
 
-    `ash_mqtt` is a broker-side concern — it generates `mosquitto.conf`
-    / `emqx.conf` / ACL files from the MQTT DSL declared in the
+    `ash_mqtt` is a broker-side concern — it renders a Mosquitto ACL
+    file and an EMQX JSON bundle from the MQTT DSL declared in the
     operator's resources. The installer therefore does not patch any
     Phoenix routers; the MQTT listener lives in the broker the operator
     deploys alongside their app.
@@ -99,11 +99,13 @@ if Code.ensure_loaded?(Igniter) do
       The broker-config output directory is `#{@broker_config_dir}/`.
       Once you have declared MQTT topics on your Ash resources, run:
 
-        mix soot.broker.gen_config
+        mix ash_mqtt.gen.mosquitto_acl --resource MyApp.Device
+        mix ash_mqtt.gen.emqx_config --resource MyApp.Device
 
-      to render `mosquitto.conf` / `emqx.conf` / ACL files into that
-      directory. Mount the rendered files into your broker container
-      (or symlink them into `/etc/mosquitto/`) to take effect.
+      to render `mosquitto.acl` / `emqx.json` into that directory
+      (`mix soot.broker.gen_config` does both when you use the `soot`
+      package). Mount the ACL file into your Mosquitto container, or
+      feed the JSON bundle to your EMQX provisioning.
       """)
     end
   end
@@ -117,7 +119,7 @@ else
     def run(_argv) do
       Mix.shell().error("""
       The task `ash_mqtt.install` requires igniter. Add
-      `{:igniter, "~> 0.6"}` to your project deps and try again, or
+      `{:igniter, "~> 0.9"}` to your project deps and try again, or
       invoke via:
 
           mix igniter.install ash_mqtt

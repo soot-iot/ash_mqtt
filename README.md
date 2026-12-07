@@ -1,11 +1,13 @@
 # `ash_mqtt`
 
-MQTT as an Ash transport. Two cooperating extensions:
+MQTT topic declarations on Ash resources, broker ACL generation from
+those declarations, and a small MQTT 5 runtime client. Two cooperating
+extensions:
 
 * **`AshMqtt.Resource`** — adds an `mqtt do … end` section to a resource
   for declaring topic patterns, QoS, retain, payload format, ACL policy,
-  and Ash actions exposed at MQTT topics (request/response with MQTT 5
-  correlation).
+  and named actions bound to MQTT topics (optionally request/response
+  with MQTT 5 correlation).
 * **`AshMqtt.Shadow`** — adds an `mqtt_shadow do … end` section that
   expands a base pattern into the four conventional shadow topics
   (`desired`, `reported`, `delta`, `get`) following the AWS / Azure
@@ -14,12 +16,29 @@ MQTT as an Ash transport. Two cooperating extensions:
 Topic declarations compile to broker-native configuration:
 
 * `AshMqtt.BrokerConfig.Mosquitto.render/2` — Mosquitto ACL file.
-* `AshMqtt.BrokerConfig.EMQX.render/2` (and `to_json/2`) — EMQX REST API
-  bundle (`%{acl: [...], rules: [...]}`).
+* `AshMqtt.BrokerConfig.EMQX.render/2` (and `to_json/2`) — a JSON
+  bundle for EMQX (`%{acl: [...], rules: [...]}`).
 
 Both renderers go through `AshMqtt.BrokerConfig`, which combines
 declarations from both DSLs so a resource using either or both is
 rendered the same way.
+
+## Installation
+
+```elixir
+{:ash_mqtt, github: "soot-iot/ash_mqtt", branch: "main"},
+# only if you use AshMqtt.Runtime.Transport.EMQTT:
+{:emqtt, "~> 1.16"}
+```
+
+`mix igniter.install ash_mqtt` (or `mix ash_mqtt.install` in a project
+that already has `igniter`) adds `:ash_mqtt` to the formatter's
+`import_deps` so the DSL formats without parentheses, creates
+`priv/broker/`, and sets `config :ash_mqtt, broker_config_dir:
+"priv/broker"`.
+
+Requires Elixir `~> 1.18`; developed and tested on Elixir 1.20.5 /
+OTP 29.1.3 (see `.tool-versions`).
 
 ## DSL surface
 
@@ -86,6 +105,9 @@ end
 | `:public_subscribe`  | anyone subscribes; only the tenant publishes                      |
 | `:public_publish`    | anyone publishes; only the tenant subscribes                      |
 
+An `action ..., reply: true` additionally opens `<topic>/reply/+`, which
+is where the runtime client puts its per-request response topics.
+
 ## Mix tasks
 
 ```sh
@@ -97,8 +119,12 @@ mix ash_mqtt.gen.emqx_config --out priv/broker/emqx.json \
                              --resource MyApp.Device
 ```
 
-Pushing the EMQX bundle to a live broker (`POST /api/v5/...`) is left to
-the operator; the renderers stop at producing the artifacts.
+`--out` is optional. It defaults to `mosquitto.acl` / `emqx.json` inside
+the directory set by `config :ash_mqtt, broker_config_dir: ...`
+(`priv/broker` when unset).
+
+Pushing the EMQX bundle to a live broker is left to the operator; the
+renderers stop at producing the artifacts (see "Not implemented").
 
 ## Runtime
 
@@ -132,7 +158,9 @@ correlations. It runs on top of any module implementing the
 # Fire-and-forget
 :ok = AshMqtt.Runtime.Client.publish(client, "topic/up", "hello")
 
-# Request / reply (MQTT 5 correlation)
+# Request / reply (MQTT 5 correlation). The response topic is
+# "<request topic>/reply/<correlation hex>" unless the client was
+# started with :reply_prefix.
 {:ok, reply} =
   AshMqtt.Runtime.Client.invoke(client,
     "tenants/acme/devices/d1/cmd/read_config",
@@ -151,6 +179,28 @@ correlations. It runs on top of any module implementing the
 the DSL + broker-config generators don't pull it (and its
 `:quicer` C-NIF) into their build.
 
+## Not implemented
+
+* The DSL and the runtime are not connected. `action :name, topic: ...`
+  records a name, topic, `reply`, `timeout`, `qos` and `payload_format`;
+  nothing checks that an Ash action of that name exists, and
+  `AshMqtt.Runtime.Client` neither calls Ash actions nor reads the
+  declarations. `invoke/3` and `dispatch/3` take plain topic strings
+  and binaries; encoding payloads per `payload_format` is up to the
+  caller.
+* The `acl` entries of the EMQX bundle are this library's own shape
+  (`permission` / `action` / `topic` plus a `username` or `clientid`
+  placeholder), not a body that EMQX's authorization REST API accepts
+  as is. Whoever pushes the bundle has to map them onto the
+  authorization source in use. The `rules` entries are
+  `SELECT * FROM "<topic>"` statements without actions or a schema
+  binding, and their topic keeps the `${username}` / `${clientid}`
+  placeholders, which the rule engine does not expand, so on their own
+  they validate nothing.
+* `:device_owned` renders the same Mosquitto lines as
+  `:tenant_isolated` plus a comment; the difference only exists on
+  EMQX (`clientid` instead of `username` match).
+
 ## Out of scope (v0.1)
 
 * Topic alias optimisation, custom QoS upgrade/downgrade flows, sticky
@@ -166,17 +216,10 @@ the DSL + broker-config generators don't pull it (and its
 mix test
 ```
 
-60 tests + 4 doctests across topic helpers, DSL parse + Info,
-broker-config dispatch, Mosquitto ACL rendering (incl. all four ACL
-policies), EMQX JSON rendering (incl. `to_json/2` round-trip and `:opaque`
-skip), shadow-DSL expansion + direction conventions, both mix tasks
-end-to-end, and the runtime layer over the in-memory `Test` transport
-(publish, invoke happy path with correlation roundtrip + auto-subscribe
-to the response topic, invoke timeout, late-reply silent drop, dispatch
-to a handler with `{:reply, body}` round trip back to the request's
-response_topic, handler returning `:ok` publishes nothing, handler
-exception is caught and the client stays alive, MQTT topic-filter
-wildcards including `+` and `#`).
+The unit suite covers the topic helpers, DSL parsing and `Info`
+functions, broker-config dispatch, Mosquitto ACL and EMQX JSON
+rendering, shadow expansion, the mix tasks and installer, and the
+runtime client over the in-memory `Test` transport.
 
 ### Integration tests (optional, opt-in)
 
@@ -191,8 +234,8 @@ Bring the brokers up locally with the bundled compose file:
 docker compose -f docker/docker-compose.yml up -d
 ```
 
-This runs `emqx/emqx:5.8` on `127.0.0.1:1883` and
-`eclipse-mosquitto:2.0` on `127.0.0.1:1884`, both with anonymous MQTT 5
+This runs `emqx/emqx:5.8.0` on port `1883` and
+`eclipse-mosquitto:2.0` on port `1884`, both with anonymous MQTT 5
 enabled.
 
 Run the suite against either broker:
@@ -214,5 +257,5 @@ request/reply flow including timeout, two concurrent invokes routed by
 correlation-data, handler returning `:ok`, and a raising handler
 leaving both clients alive.
 
-CI runs the unit suite on every push and a separate matrix job per
-broker for the integration suite (see `.github/workflows/ci.yml`).
+CI (`.github/workflows/ci.yml`) has two jobs: static checks plus the
+unit suite, and the integration suite once per broker.

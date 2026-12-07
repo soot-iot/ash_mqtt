@@ -83,7 +83,8 @@ defmodule AshMqtt.Resource do
       name: [
         type: :atom,
         required: true,
-        doc: "The Ash action this MQTT-exposed action corresponds to."
+        doc:
+          "Name of the action. By convention the Ash action it corresponds to; this is not verified."
       ],
       topic: [
         type: :string,
@@ -94,7 +95,7 @@ defmodule AshMqtt.Resource do
         type: :boolean,
         default: false,
         doc:
-          "If true, the broker generates a response topic per request and the client correlates."
+          "If true, the action is request/response: the caller supplies an MQTT 5 response topic under `<topic>/reply/` and correlates the reply."
       ],
       timeout: [
         type: :pos_integer,
