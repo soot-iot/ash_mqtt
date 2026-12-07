@@ -1,34 +1,34 @@
 # `ash_mqtt`
 
-MQTT topic declarations on Ash resources, broker ACL generation from
-those declarations, and a small MQTT 5 runtime client. Two cooperating
-extensions:
+MQTT for Ash resources: declare topics and MQTT-invocable actions on a
+resource, generate broker authorization rules from the declarations,
+and serve the actions at runtime.
 
-* **`AshMqtt.Resource`** — adds an `mqtt do … end` section to a resource
-  for declaring topic patterns, QoS, retain, payload format, ACL policy,
-  and named actions bound to MQTT topics (optionally request/response
-  with MQTT 5 correlation).
-* **`AshMqtt.Shadow`** — adds an `mqtt_shadow do … end` section that
+* **`AshMqtt.Resource`** adds an `mqtt do … end` section to a resource:
+  topic patterns with QoS, retain, payload format and ACL policy, and
+  Ash actions exposed at MQTT topics (optionally request/response over
+  MQTT 5 response topics and correlation data).
+* **`AshMqtt.Shadow`** adds an `mqtt_shadow do … end` section that
   expands a base pattern into the four conventional shadow topics
-  (`desired`, `reported`, `delta`, `get`) following the AWS / Azure
-  shape so existing tooling and devices interop.
-
-Topic declarations compile to broker-native configuration:
-
-* `AshMqtt.BrokerConfig.Mosquitto.render/2` — Mosquitto ACL file.
-* `AshMqtt.BrokerConfig.EMQX.render/2` (and `to_json/2`) — a JSON
-  bundle for EMQX (`%{acl: [...], rules: [...]}`).
-
-Both renderers go through `AshMqtt.BrokerConfig`, which combines
-declarations from both DSLs so a resource using either or both is
-rendered the same way.
+  (`desired`, `reported`, `delta`, `get`).
+* **`AshMqtt.BrokerConfig.Mosquitto`** and
+  **`AshMqtt.BrokerConfig.EMQX`** render the declarations into a
+  Mosquitto `acl_file` and an EMQX `acl.conf`;
+  `AshMqtt.BrokerConfig.EMQX.Api` loads the latter into a running EMQX.
+* **`AshMqtt.Runtime.Listener`** subscribes to the declared action
+  topics and runs the Ash actions; **`AshMqtt.Runtime`** publishes,
+  subscribes and calls actions by declaration;
+  **`AshMqtt.Runtime.Client`** is the MQTT 5 client underneath.
 
 ## Installation
 
 ```elixir
 {:ash_mqtt, github: "soot-iot/ash_mqtt", branch: "main"},
 # only if you use AshMqtt.Runtime.Transport.EMQTT:
-{:emqtt, "~> 1.16"}
+{:emqtt, "~> 1.16"},
+# only for payload_format :cbor / :arrow_ipc:
+{:cbor, "~> 1.0"},
+{:arrow, github: "lawik/arrow", branch: "main"}
 ```
 
 `mix igniter.install ash_mqtt` (or `mix ash_mqtt.install` in a project
@@ -88,92 +88,179 @@ defmodule MyApp.Device.Shadow do
 end
 ```
 
-`:variable` placeholders in patterns are translated per broker:
+An `action` names an Ash action of the resource; a declaration that
+does not is a compile error. So are a `:tenant_isolated` pattern without
+`:tenant_id` and a `:device_owned` pattern without `:device_id`.
 
-| placeholder   | Mosquitto | EMQX            |
-|---------------|-----------|-----------------|
-| `:tenant_id`  | `%u`      | `${username}`   |
-| `:device_id`  | `%c`      | `${clientid}`   |
-| anything else | `+`       | `+`             |
+## Identity and ACL policies
 
-## ACL policies
+The generated rules are written for **devices** that the broker has
+authenticated with the tenant as MQTT username and the device id as
+MQTT client id. Two placeholder names are tied to that identity; every
+other placeholder is a free single-level wildcard:
 
-| name                 | meaning                                                           |
-|----------------------|-------------------------------------------------------------------|
-| `:tenant_isolated`   | per-cert (`%u` / `${username}`); the default                      |
-| `:device_owned`      | per-client-id; pair with `clientid_must_match_username` listener  |
-| `:public_subscribe`  | anyone subscribes; only the tenant publishes                      |
-| `:public_publish`    | anyone publishes; only the tenant subscribes                      |
+| placeholder   | bound to   | Mosquitto | EMQX            |
+|---------------|------------|-----------|-----------------|
+| `:tenant_id`  | username   | `%u`      | `${username}`   |
+| `:device_id`  | client id  | `%c`      | `${clientid}`   |
+| anything else | nothing    | `+`       | `+`             |
 
-An `action ..., reply: true` additionally opens `<topic>/reply/+`, which
-is where the runtime client puts its per-request response topics.
+The policy decides which of the two a rule binds:
+
+| policy               | a client may use the topic…                                                                 |
+|----------------------|---------------------------------------------------------------------------------------------|
+| `:tenant_isolated`   | of any device of its own tenant (`:tenant_id` bound, `:device_id` is `+`); the default        |
+| `:device_owned`      | of its own device only (`:device_id` bound, and `:tenant_id` when the pattern has one)       |
+| `:public_subscribe`  | to subscribe: every client. To publish: the owner (both placeholders bound)                  |
+| `:public_publish`    | to publish: every client. To subscribe: the owner                                            |
+
+`direction` is from the device's point of view: `:inbound` lets the
+device subscribe, `:outbound` lets it publish, `:bidirectional` both.
+For the public policies the owner's side is only granted when the
+direction includes it.
+
+For an `action`, devices may publish on the action topic and, with
+`reply: true`, subscribe to `<topic>/reply/+`. Actions take
+`:tenant_isolated` or `:device_owned` (`acl:` on the action, else the
+section default).
+
+The rules compare topics against the username and client id; making
+sure a client cannot pick someone else's is the job of the broker's
+authentication (for example mutual TLS with the certificate identity
+as username, and the client id tied to it). The backend that serves
+actions and consumes device traffic needs access across tenants: name
+its username with `backend_users:` / `--backend-user`, or make it a
+superuser in the broker.
+
+`Fixture → rules` for one topic of each kind (`mosquitto.acl` /
+`emqx_acl.conf`):
+
+```
+pattern read tenants/%u/devices/+/cmd                 {allow, all, subscribe, ["tenants/${username}/devices/+/cmd"]}.
+pattern write tenants/%u/devices/%c/telemetry         {allow, all, publish, ["tenants/${username}/devices/${clientid}/telemetry"]}.
+pattern read tenants/+/announcements                  {allow, all, subscribe, ["tenants/+/announcements"]}.
+user backend / topic readwrite #                      {allow, {username, "backend"}, all, ["#"]}.
+(acl_file denies the rest)                            {deny, all}.
+```
 
 ## Mix tasks
 
 ```sh
-mix ash_mqtt.gen.mosquitto_acl --out priv/broker/mosquitto.acl \
-                               --resource MyApp.Device \
-                               --resource MyApp.Device.Shadow
+mix ash_mqtt.gen.mosquitto_acl --resource MyApp.Device \
+                               --resource MyApp.Device.Shadow \
+                               --backend-user backend
+# -> priv/broker/mosquitto.acl
 
-mix ash_mqtt.gen.emqx_config --out priv/broker/emqx.json \
-                             --resource MyApp.Device
+mix ash_mqtt.gen.emqx_acl --resource MyApp.Device --backend-user backend
+# -> priv/broker/emqx_acl.conf
+
+mix ash_mqtt.push.emqx_acl --url http://localhost:18083 \
+                           --api-key "$EMQX_API_KEY" --api-secret "$EMQX_API_SECRET"
 ```
 
-`--out` is optional. It defaults to `mosquitto.acl` / `emqx.json` inside
-the directory set by `config :ash_mqtt, broker_config_dir: ...`
-(`priv/broker` when unset).
+`--out` overrides the output path, which otherwise is `mosquitto.acl` /
+`emqx_acl.conf` inside the directory set by
+`config :ash_mqtt, broker_config_dir: ...` (`priv/broker` when unset).
+Both files are plain text with one rule per line, meant to be committed
+and diffed.
 
-Pushing the EMQX bundle to a live broker is left to the operator; the
-renderers stop at producing the artifacts (see "Not implemented").
+* **Mosquitto**: point `acl_file` at the file and run the listener with
+  `allow_anonymous false`. An `acl_file` denies whatever it does not
+  allow.
+* **EMQX 5.x / 6.x**: the file is the content of the `file`
+  authorization source. Mount it as `etc/acl.conf`, or push it:
+  `mix ash_mqtt.push.emqx_acl` (`AshMqtt.BrokerConfig.EMQX.Api.push/2`)
+  sends `PUT /api/v5/authorization/sources/file` with
+  `{"type": "file", "enable": true, "rules": "<file content>"}` and
+  falls back to `POST /api/v5/authorization/sources` when the broker
+  has no file source. The file ends in `{deny, all}.`; the broker needs
+  an authenticator so that `${username}` means something.
 
 ## Runtime
 
-`AshMqtt.Runtime.Client` is a `GenServer` that owns an MQTT
-connection, publishes / subscribes, and tracks pending request/reply
-correlations. It runs on top of any module implementing the
-`AshMqtt.Runtime.Transport` behavior. Two implementations ship:
+### Serving actions
+
+`AshMqtt.Runtime.Listener` subscribes to every declared action topic
+and turns each message into a call of the Ash action:
+
+```elixir
+children = [
+  {AshMqtt.Runtime.Listener,
+   resources: [MyApp.Device],
+   transport: AshMqtt.Runtime.Transport.EMQTT,
+   transport_opts: [host: ~c"broker.example.com", port: 8883, username: "backend", ssl: true, ...]}
+]
+```
+
+* The topic's placeholder values are passed to the action as inputs of
+  the same name (when the action accepts them) and override the
+  payload, which is decoded per `payload_format` (`:json` or `:cbor`)
+  and must be a map.
+* The action runs with `authorize?: true` and an `AshMqtt.Actor`
+  holding the tenant and device the ACL policy vouches for
+  (`device_id` only under `:device_owned`). `actor:` and `tenant:`
+  options map it to your own actor / Ash tenant; by default the tenant
+  is `:tenant_id` for resources with multitenancy.
+* `:create`, `:read` and generic actions are called directly. `:update`
+  and `:destroy` first fetch the record by primary key, taken from the
+  topic variables or the payload.
+* With `reply: true` the result goes to the request's response topic
+  (which must be `<request topic>/reply/<id>`) as
+  `{"ok": true, "result": ...}` or
+  `{"ok": false, "error": {"class": ..., "errors": [...]}}`.
+
+### Using declarations from a client
+
+```elixir
+{:ok, client} =
+  AshMqtt.Runtime.Client.start_link(
+    transport: AshMqtt.Runtime.Transport.EMQTT,
+    transport_opts: [host: ~c"broker.example.com", username: "acme", clientid: "d1", ...]
+  )
+
+vars = %{tenant_id: "acme", device_id: "d1"}
+
+# Declared topic: pattern expanded, payload encoded, declared qos/retain applied.
+:ok = AshMqtt.Runtime.publish(client, MyApp.Device, :events_out, vars, %{"temp" => 21.5})
+
+:ok =
+  AshMqtt.Runtime.subscribe(client, MyApp.Device, :cmd_in,
+    fn payload, vars, _message -> handle(payload, vars) end, vars: vars)
+
+# Declared action, served by a Listener elsewhere. Waits for the reply
+# (up to the declared timeout) when the action is `reply: true`.
+{:ok, config} = AshMqtt.Runtime.call(client, MyApp.Device, :read_config, vars)
+```
+
+### Payload formats
+
+| format       | Elixir term                              | dependency                            |
+|--------------|------------------------------------------|---------------------------------------|
+| `:json`      | anything `Jason` encodes                 | —                                     |
+| `:cbor`      | anything `CBOR` encodes                  | `{:cbor, "~> 1.0"}`                   |
+| `:arrow_ipc` | `%{schema: schema, batches: [batch]}`    | `{:arrow, github: "lawik/arrow"}`     |
+| `:opaque`    | a binary, untouched                      | —                                     |
+
+Actions take `:json` or `:cbor`; shadows `:json` or `:cbor`.
+
+### The client
+
+`AshMqtt.Runtime.Client` is a `GenServer` that owns an MQTT connection
+and works on plain topics and binaries: `publish/4`, `invoke/3`
+(request/reply with a response topic of
+`<request topic>/reply/<correlation hex>`, or under `:reply_prefix`)
+and `dispatch/4` (subscribe with a handler that may return
+`{:reply, body}`). It runs on any `AshMqtt.Runtime.Transport`:
 
 | transport                              | use                                                      |
 |----------------------------------------|----------------------------------------------------------|
 | `AshMqtt.Runtime.Transport.EMQTT`      | production; talks to a real broker via the `:emqtt` lib |
 | `AshMqtt.Runtime.Transport.Test`       | in-memory; tests record published messages + inject inbound deliveries |
 
-```elixir
-{:ok, client} =
-  AshMqtt.Runtime.Client.start_link(
-    transport: AshMqtt.Runtime.Transport.EMQTT,
-    transport_opts: [
-      host: ~c"broker.example.com",
-      port: 8883,
-      ssl: true,
-      ssl_opts: [
-        certfile: "priv/pki/client_chain.pem",
-        keyfile:  "priv/pki/client_key.pem",
-        cacertfile: "priv/pki/trust_bundle.pem",
-        verify: :verify_peer
-      ]
-    ]
-  )
-
-# Fire-and-forget
-:ok = AshMqtt.Runtime.Client.publish(client, "topic/up", "hello")
-
-# Request / reply (MQTT 5 correlation). The response topic is
-# "<request topic>/reply/<correlation hex>" unless the client was
-# started with :reply_prefix.
-{:ok, reply} =
-  AshMqtt.Runtime.Client.invoke(client,
-    "tenants/acme/devices/d1/cmd/read_config",
-    payload: <<>>, timeout: 5_000)
-
-# Server-side dispatcher: the handler may return :ok / {:reply, body} /
-# {:reply, body, opts}. {:reply, _} publishes the body to the request's
-# response_topic with the same correlation_data.
-:ok =
-  AshMqtt.Runtime.Client.dispatch(client,
-    "tenants/+/devices/+/cmd/reboot",
-    fn msg -> handle_reboot(msg) end)
-```
+A subscription the broker refuses is
+`{:error, {:subscribe_refused, reason_code}}`; a QoS 1/2 publish
+acknowledged with a failure code is
+`{:error, {:publish_refused, reason_code}}`.
 
 `:emqtt` is an `optional: true` dependency — operators who only use
 the DSL + broker-config generators don't pull it (and its
@@ -184,36 +271,16 @@ which needs `cmake` and a C toolchain. With emqtt 1.16.2 / quicer
 0.2.15 that build works with GCC 13 (Ubuntu 24.04) and fails with
 GCC 15 (Ubuntu 26.04); CI is pinned to `ubuntu-24.04` for that reason.
 
-## Not implemented
+## Limits
 
-* The DSL and the runtime are not connected. `action :name, topic: ...`
-  records a name, topic, `reply`, `timeout`, `qos` and `payload_format`;
-  nothing checks that an Ash action of that name exists, and
-  `AshMqtt.Runtime.Client` neither calls Ash actions nor reads the
-  declarations. `invoke/3` and `dispatch/3` take plain topic strings
-  and binaries; encoding payloads per `payload_format` is up to the
-  caller.
-* The `acl` entries of the EMQX bundle are this library's own shape
-  (`permission` / `action` / `topic` plus a `username` or `clientid`
-  placeholder), not a body that EMQX's authorization REST API accepts
-  as is. Whoever pushes the bundle has to map them onto the
-  authorization source in use. The `rules` entries are
-  `SELECT * FROM "<topic>"` statements without actions or a schema
-  binding, and their topic keeps the `${username}` / `${clientid}`
-  placeholders, which the rule engine does not expand, so on their own
-  they validate nothing.
-* `:device_owned` renders the same Mosquitto lines as
-  `:tenant_isolated` plus a comment; the difference only exists on
-  EMQX (`clientid` instead of `username` match).
-
-## Out of scope (v0.1)
-
-* Topic alias optimisation, custom QoS upgrade/downgrade flows, sticky
-  session management beyond MQTT 5 defaults.
-* Reconnect / backoff policy in the runtime client. Operators wrap the
-  GenServer in a `Supervisor` for restart; smarter retry comes later.
-* Live EMQX dashboard push (the renderer's output is REST-shaped, but
-  the HTTP client lives in operator code).
+* The client does not reconnect. When the connection drops it logs and
+  stays down; supervise it (and the listener) so a restart
+  re-subscribes.
+* Every running listener handles every message. Run one per broker;
+  there is no shared-subscription support.
+* The shadow extension declares topics (and their broker rules); it
+  does not compute deltas or store shadow state.
+* `desired_attributes` / `reported_attributes` are descriptive only.
 
 ## Tests
 
@@ -221,46 +288,51 @@ GCC 15 (Ubuntu 26.04); CI is pinned to `ubuntu-24.04` for that reason.
 mix test
 ```
 
-The unit suite covers the topic helpers, DSL parsing and `Info`
-functions, broker-config dispatch, Mosquitto ACL and EMQX JSON
-rendering, shadow expansion, the mix tasks and installer, and the
-runtime client over the in-memory `Test` transport.
+The unit suite covers the topic helpers, DSL parsing and compile-time
+validation, grant derivation, Mosquitto and EMQX rendering, the EMQX
+API client against a stubbed HTTP function, payload codecs, the mix
+tasks and installer, and the runtime (client, declaration helpers,
+listener) over the in-memory transport.
 
-### Integration tests (optional, opt-in)
+### Integration tests
 
-A second suite under `test/integration/` exercises the runtime client
-against a real MQTT 5 broker via the `:emqtt`-backed transport. It is
-tagged `:integration` and excluded by default, so plain `mix test`
-never starts a broker.
-
-Bring the brokers up locally with the bundled compose file:
+`test/integration/` runs against real brokers that require
+authentication and deny by default. It is tagged `:integration` and
+excluded from plain `mix test`.
 
 ```sh
-docker compose -f docker/docker-compose.yml up -d
-```
+# Mosquitto loads its ACL file at start, so render it first.
+MIX_ENV=test mix ash_mqtt.gen.mosquitto_acl \
+  --out docker/mosquitto/mosquitto.acl --backend-user backend \
+  --resource AshMqtt.Test.Fixtures.Thing
 
-This runs `emqx/emqx:5.8.0` on port `1883` and
-`eclipse-mosquitto:2.0` on port `1884`, both with anonymous MQTT 5
-enabled.
+docker compose -f docker/docker-compose.yml up -d --wait
 
-Run the suite against either broker:
-
-```sh
 MQTT_BROKER=emqx       mix test --only integration
 MQTT_BROKER=mosquitto  mix test --only integration
 ```
 
-Override `MQTT_HOST`, `MQTT_EMQX_PORT`, `MQTT_MOSQUITTO_PORT` to point
-at a non-local stack.
+The compose file runs `emqx/emqx:6.3.3` (MQTT on `1883`, REST API on
+`18083`) and `eclipse-mosquitto:2.1.4-alpine` (`1884`). Override with
+`EMQX_IMAGE`, `MOSQUITTO_IMAGE`, `MQTT_HOST`, `MQTT_EMQX_PORT`,
+`MQTT_EMQX_API_PORT`, `MQTT_MOSQUITTO_PORT`. After changing the
+fixture's declarations, re-render and
+`docker compose ... up -d --force-recreate mosquitto`; for EMQX the
+suite pushes the rules itself.
 
-The integration suite covers connect/disconnect lifecycle, connect
-failure to a closed port, QoS 0 and QoS 1 publish→subscribe delivery,
-single-level (`+`) and multi-level (`#`) wildcard subscriptions,
-retained-message delivery to a late subscriber, MQTT 5 property
-round-trip (Content-Type), and the full `invoke` ↔ `dispatch`
-request/reply flow including timeout, two concurrent invokes routed by
-correlation-data, handler returning `:ok`, and a raising handler
-leaving both clients alive.
+* `broker_enforcement_integration_test.exs` gets the rules generated
+  from `AshMqtt.Test.Fixtures.Thing` into the broker the way an
+  operator does (EMQX: `mix ash_mqtt.gen.emqx_acl` then
+  `mix ash_mqtt.push.emqx_acl` over the REST API; Mosquitto: the
+  rendered `acl_file`) and checks with real clients what is delivered:
+  a device on its own topics, against another device's and another
+  tenant's, each direction, each policy, undeclared topics, usernames
+  and client ids that look like wildcards, and unauthenticated
+  connects. It then serves the fixture's actions through
+  `AshMqtt.Runtime.Listener` and calls them from device clients.
+* `runtime_integration_test.exs` exercises the client and the `:emqtt`
+  transport: lifecycle, QoS 0/1, wildcards, retained messages, MQTT 5
+  properties, `invoke`/`dispatch` request-reply.
 
-CI (`.github/workflows/ci.yml`) has two jobs: static checks plus the
-unit suite, and the integration suite once per broker.
+CI (`.github/workflows/ci.yml`) runs static checks plus the unit suite,
+and the integration suite against EMQX 6.3, EMQX 5.10 and Mosquitto 2.1.

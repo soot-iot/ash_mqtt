@@ -1,0 +1,87 @@
+# Changelog
+
+All notable changes to `ash_mqtt` are documented here. The format
+follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
+the project adheres to semantic versioning.
+
+## [Unreleased]
+
+### Added
+- `AshMqtt.Runtime.Listener` serves declared actions: it subscribes to
+  the action topics, turns each message into a call of the Ash action
+  (topic placeholders as trusted input, `AshMqtt.Actor` as actor,
+  `authorize?: true`) and publishes the result for `reply: true`
+  actions.
+- `AshMqtt.Runtime.publish/6`, `subscribe/5` and `call/6` use a
+  resource's declarations from a client: pattern expansion, payload
+  encoding, and the declared `qos`, `retain` and `timeout`.
+- `AshMqtt.Payload` implements the payload formats: `:json`, `:cbor`
+  (optional dep `cbor`), `:arrow_ipc` (optional dep `arrow`) and
+  `:opaque`.
+- `AshMqtt.BrokerConfig.grants/1` exposes the broker-neutral
+  permissions both renderers work from.
+- `AshMqtt.BrokerConfig.EMQX.Api` and `mix ash_mqtt.push.emqx_acl` load
+  the rendered rules into a running EMQX over its REST API.
+- `:backend_users` option on both renderers and `--backend-user` on the
+  generator tasks, to grant the backend's broker user every topic.
+- `acl:` option on `action`.
+- `AshMqtt.Topic.expand/2`, `extract/2`, `matches?/2`, `render/3` and
+  `match_filter/1`.
+- Integration tests that load the generated configuration into EMQX
+  6.3, EMQX 5.10 and Mosquitto 2.1 (authentication required, deny by
+  default) and check enforcement with real clients.
+
+### Changed
+- **EMQX output is now an `acl.conf`** for EMQX's `file` authorization
+  source (`{allow, all, publish, ["tenants/${username}/..."]}.` lines
+  ending in `{deny, all}.`). `AshMqtt.BrokerConfig.EMQX.render/2`
+  returns that text; `rules/2` returns the rules as data. The previous
+  `%{acl: [...], rules: [...]}` bundle was not something EMQX accepts:
+  posting an `acl` entry to `/api/v5/authorization/sources` answers
+  `400 missing_type_field`, and the rule-engine entries had no actions.
+  `to_json/2` and the `rules` output are gone.
+- `mix ash_mqtt.gen.emqx_config` (writing `emqx.json`) is replaced by
+  `mix ash_mqtt.gen.emqx_acl` (writing `emqx_acl.conf`).
+- **`:tenant_isolated` and `:device_owned` now differ.**
+  `:tenant_isolated` binds only `:tenant_id` to the client's username
+  and renders `:device_id` as `+`; `:device_owned` binds `:device_id`
+  to the client id (and `:tenant_id` when present). Before, both bound
+  both placeholders on Mosquitto. Declarations that relied on
+  `:tenant_isolated` for per-device isolation must switch to
+  `:device_owned`.
+- For `:public_subscribe` / `:public_publish` the owner's side is only
+  granted when the topic's `direction` includes it.
+- Action topics are publish-only for devices and `<topic>/reply/+` is
+  subscribe-only (both were read-write).
+- Compile-time validation: an `action` must name an Ash action of the
+  resource; its payload format must be `:json` or `:cbor` and its ACL
+  `:tenant_isolated` or `:device_owned`; a `:tenant_isolated` pattern
+  must contain `:tenant_id` and a `:device_owned` pattern `:device_id`
+  (also for `mqtt_shadow`'s `base`).
+- `AshMqtt.Runtime.Transport.EMQTT` reports a subscription the broker
+  refuses as `{:error, {:subscribe_refused, code}}` and a QoS 1/2
+  publish acknowledged with a failure code as
+  `{:error, {:publish_refused, code}}`; both used to return `:ok`.
+- `AshMqtt.Runtime.Client.dispatch/4` takes a `:qos` option.
+- `AshMqtt.Topic.match_filter/2` (with an unused broker argument) is
+  now `match_filter/1`.
+- The application now lists `:inets`, `:ssl` and `:public_key` (used
+  by the EMQX API client).
+- Earlier in this cycle: targets Elixir 1.20 / OTP 29, ash `~> 3.39`,
+  emqtt `~> 1.16`, igniter `~> 0.9`; the runtime client's default
+  response topic is `<request topic>/reply/<id>`; the formatter config
+  exports the DSL's `locals_without_parens`; Mosquitto public policies
+  use `pattern` lines.
+
+### Removed
+- The `:protobuf` payload format, which had no implementation.
+- The `--example` flag of `mix ash_mqtt.install`, which did nothing.
+
+### Security
+- The EMQX file starts with rules that deny everything to clients
+  whose username or client id contains `+`, `#` or `/`. EMQX 5.10
+  substitutes `${username}` / `${clientid}` into the rule's topic
+  filter unescaped, so such a client would otherwise match other
+  tenants' or devices' topics.
+- The listener only replies on `<request topic>/reply/<id>`, so a
+  request cannot make the backend publish to an arbitrary topic.
