@@ -90,7 +90,7 @@ jobs:
           - name: emqx 5.10
             broker: emqx
             services: emqx
-            emqx_image: emqx/emqx:5.10.5
+            emqx_image: emqx/emqx:5.10.6
           # mosquitto: password authentication; mosquitto-mtls: devices
           # with client certificates.
           - name: mosquitto 2.1

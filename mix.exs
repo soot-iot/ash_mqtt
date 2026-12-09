@@ -67,11 +67,13 @@ defmodule AshMqtt.MixProject do
 
   defp deps do
     [
-      {:ash, "~> 3.39"},
+      {:ash, "~> 3.40"},
       {:spark, "~> 2.7"},
       {:jason, "~> 1.4"},
       # Optional: pulled in only when the operator wants the runtime
       # client. The DSL + broker-config generators don't need it.
+      # emqtt 1.16.2 (the latest) requires `quicer` 0.2.15 exactly, so
+      # quicer stays there although 0.4.x exists.
       {:emqtt, "~> 1.16", optional: true},
       {:igniter, "~> 0.9", optional: true},
       # Optional payload codecs, see AshMqtt.Payload.

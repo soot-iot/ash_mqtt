@@ -6,6 +6,11 @@ the project adheres to semantic versioning.
 
 ## [Unreleased]
 
+### Dependencies
+- `ash ~> 3.40` (3.40.1 fixes CVE-2026-118894 and CVE-2026-141127, which
+  affect 3.39); gun 2.9.0, cowlib 2.23.0. The EMQX 5.10 integration job
+  runs on 5.10.6.
+
 ### Security
 - The generated rules isolate devices by MQTT username (tenant) and
   client id (device), which a client chooses itself; a TLS client
